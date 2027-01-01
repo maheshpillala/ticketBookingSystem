@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+
+# Environment
+.env
+.env.local
+.env.production
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Build
+dist/
+build/
+
+# Docker volumes
+pgdata/
+redisdata/
+
+# Misc
+coverage/
+.nyc_output/
+
+# Local credentials and generated files
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.local

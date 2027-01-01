@@ -1,0 +1,458 @@
+{
+  "info": {
+    "name": "🎬 Ticket Booking System",
+    "description": "Online Ticket Booking System — BookMyShow Clone\n\nSection 2: Auth APIs\nSection 3: Movies, Venues, Shows APIs\nSection 4: Seat Locking + Booking Flow (Core Concurrency)\n\n## Setup\n1. Import this collection\n2. Set the `base_url` variable (default: http://localhost:5000)\n3. Run \"Login (Admin)\" or \"Login (User)\" first — it auto-sets the `token` variable\n4. All authenticated endpoints use `{{token}}` automatically\n\n## Section 4 — Booking Flow\n1. Login as a user first\n2. Get Seat Map (Section 3) → note the show_seat_ids\n3. Lock Seats → auto-saves `booking_id`\n4. Confirm Booking → uses `{{booking_id}}`, auto-generates idempotency key\n5. Or Cancel Booking → uses `{{booking_id}}`",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://localhost:5000",
+      "type": "string"
+    },
+    {
+      "key": "token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "booking_id",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "🔐 Auth (Section 2)",
+      "item": [
+        {
+          "name": "Register User",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": { "raw": "{{base_url}}/api/auth/register", "host": ["{{base_url}}"], "path": ["api", "auth", "register"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test User\",\n  \"email\": \"newuser@test.com\",\n  \"password\": \"Password123\",\n  \"phone\": \"9876543210\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Login (Admin) ⭐",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const res = pm.response.json();",
+                  "if (res.data && res.data.accessToken) {",
+                  "    pm.collectionVariables.set('token', res.data.accessToken);",
+                  "    console.log('✅ Token saved to {{token}}');",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": { "raw": "{{base_url}}/api/auth/login", "host": ["{{base_url}}"], "path": ["api", "auth", "login"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"admin@ticketbook.com\",\n  \"password\": \"admin123\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Login (User)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const res = pm.response.json();",
+                  "if (res.data && res.data.accessToken) {",
+                  "    pm.collectionVariables.set('token', res.data.accessToken);",
+                  "    console.log('✅ Token saved to {{token}}');",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": { "raw": "{{base_url}}/api/auth/login", "host": ["{{base_url}}"], "path": ["api", "auth", "login"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"user@ticketbook.com\",\n  \"password\": \"user123\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Get Profile (Me)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/auth/me", "host": ["{{base_url}}"], "path": ["api", "auth", "me"] }
+          }
+        },
+        {
+          "name": "Update Profile",
+          "request": {
+            "method": "PUT",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/auth/profile", "host": ["{{base_url}}"], "path": ["api", "auth", "profile"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Updated Name\",\n  \"phone\": \"1234567890\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Refresh Token",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "url": { "raw": "{{base_url}}/api/auth/refresh", "host": ["{{base_url}}"], "path": ["api", "auth", "refresh"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"paste_refresh_token_here\"\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "🎬 Movies (Section 3)",
+      "item": [
+        {
+          "name": "List Movies",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/movies?page=1&limit=10",
+              "host": ["{{base_url}}"],
+              "path": ["api", "movies"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "10" },
+                { "key": "genre", "value": "Action", "disabled": true },
+                { "key": "language", "value": "Telugu", "disabled": true },
+                { "key": "search", "value": "pushpa", "disabled": true },
+                { "key": "sort", "value": "release_date", "disabled": true },
+                { "key": "order", "value": "desc", "disabled": true }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Movie by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/movies/1", "host": ["{{base_url}}"], "path": ["api", "movies", "1"] }
+          }
+        },
+        {
+          "name": "Create Movie 🔒 Admin",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/movies", "host": ["{{base_url}}"], "path": ["api", "movies"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Interstellar 2\",\n  \"description\": \"A sequel to the epic space exploration film.\",\n  \"duration_minutes\": 165,\n  \"genre\": \"Sci-Fi\",\n  \"language\": \"English\",\n  \"rating\": \"UA\",\n  \"poster_url\": \"https://placehold.co/300x450?text=Interstellar+2\",\n  \"release_date\": \"2026-12-25\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Update Movie 🔒 Admin",
+          "request": {
+            "method": "PUT",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/movies/1", "host": ["{{base_url}}"], "path": ["api", "movies", "1"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"description\": \"Updated description for Pushpa 2\",\n  \"rating\": \"A\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Delete Movie (Soft) 🔒 Admin",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/movies/6", "host": ["{{base_url}}"], "path": ["api", "movies", "6"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "🏢 Venues (Section 3)",
+      "item": [
+        {
+          "name": "List Cities",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/cities", "host": ["{{base_url}}"], "path": ["api", "cities"] }
+          }
+        },
+        {
+          "name": "List Venues",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/venues?city_id=1",
+              "host": ["{{base_url}}"],
+              "path": ["api", "venues"],
+              "query": [
+                { "key": "city_id", "value": "1", "description": "Filter by city (1=Mumbai, 2=Delhi, 3=Bangalore)" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Venue Screens",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/venues/1/screens", "host": ["{{base_url}}"], "path": ["api", "venues", "1", "screens"] }
+          }
+        },
+        {
+          "name": "Create Venue 🔒 Admin",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/venues", "host": ["{{base_url}}"], "path": ["api", "venues"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Cinepolis Fun Republic\",\n  \"city_id\": 1,\n  \"address\": \"Andheri West, Mumbai\",\n  \"total_screens\": 4\n}"
+            }
+          }
+        },
+        {
+          "name": "Create Screen 🔒 Admin",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/venues/1/screens", "host": ["{{base_url}}"], "path": ["api", "venues", "1", "screens"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Screen 6 - 4DX\",\n  \"total_seats\": 80,\n  \"seats_per_row\": 10\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "🎭 Shows (Section 3)",
+      "item": [
+        {
+          "name": "Get Shows for Movie",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/movies/1/shows",
+              "host": ["{{base_url}}"],
+              "path": ["api", "movies", "1", "shows"],
+              "query": [
+                { "key": "city_id", "value": "1", "disabled": true, "description": "Filter by city" },
+                { "key": "date", "value": "2026-09-30", "disabled": true, "description": "Filter by date (YYYY-MM-DD)" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Seat Map ⭐",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/shows/1/seats", "host": ["{{base_url}}"], "path": ["api", "shows", "1", "seats"] }
+          }
+        },
+        {
+          "name": "Create Show 🔒 Admin",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": { "raw": "{{base_url}}/api/shows", "host": ["{{base_url}}"], "path": ["api", "shows"] },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"movie_id\": 1,\n  \"screen_id\": 4,\n  \"show_time\": \"2026-10-05T20:00:00.000Z\",\n  \"price_regular\": 250,\n  \"price_premium\": 400,\n  \"price_vip\": 600\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "🎫 Bookings (Section 4)",
+      "description": "Seat Locking + Booking Flow (Core Concurrency)\n\nFlow: Get Seat Map → Lock Seats → Confirm (Pay) → Done\n\n⚠️ Login as a USER first (not admin) before testing booking flow.\n\nThe Lock Seats request auto-saves {{booking_id}} for use in Confirm and Cancel.",
+      "item": [
+        {
+          "name": "1. Lock Seats ⭐",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const res = pm.response.json();",
+                  "if (res.data && res.data.booking && res.data.booking.id) {",
+                  "    pm.collectionVariables.set('booking_id', res.data.booking.id);",
+                  "    console.log('✅ booking_id saved:', res.data.booking.id);",
+                  "    console.log('⏰ Expires at:', res.data.booking.expires_at);",
+                  "    console.log('💰 Total:', res.data.booking.total_amount);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/bookings/lock-seats",
+              "host": ["{{base_url}}"],
+              "path": ["api", "bookings", "lock-seats"]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"show_id\": 1,\n  \"show_seat_ids\": [1, 2, 3]\n}",
+              "options": {
+                "raw": { "language": "json" }
+              }
+            },
+            "description": "Lock selected seats for 5 minutes. Creates a pending booking.\n\n**How to get show_seat_ids:**\n1. Call GET /api/shows/1/seats\n2. Pick seat_id values from the seat_map response\n\nThe show_seat_ids are the `show_seat_id` values from the seat map.\n\n**Response:** Returns booking ID, locked seats, expiry time.\n\n**Concurrency:** Uses Redis SETNX (distributed lock) + DB optimistic locking (version column). If any seat is already locked → 409 Conflict."
+          }
+        },
+        {
+          "name": "2. Confirm Booking (Pay) ⭐",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "// Auto-generate a unique idempotency key to prevent double-charge",
+                  "const idempotencyKey = 'idem-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9);",
+                  "pm.variables.set('idempotency_key', idempotencyKey);",
+                  "console.log('🔑 Generated idempotency_key:', idempotencyKey);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/bookings/confirm",
+              "host": ["{{base_url}}"],
+              "path": ["api", "bookings", "confirm"]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"booking_id\": \"{{booking_id}}\",\n  \"payment_method\": \"credit_card\",\n  \"idempotency_key\": \"{{idempotency_key}}\"\n}",
+              "options": {
+                "raw": { "language": "json" }
+              }
+            },
+            "description": "Confirm a pending booking by processing payment.\n\n**Prerequisites:** Run \"Lock Seats\" first — it auto-saves `{{booking_id}}`.\n\n**Idempotency:** The pre-request script auto-generates a unique idempotency_key. Sending the same key twice returns the original payment (no double-charge).\n\n**Payment Methods:** credit_card, debit_card, upi, net_banking, wallet\n\n**Simulation:** Payment has a 90% success rate. On failure, seats are released automatically.\n\n**Must complete within 5 minutes** of locking seats, or the booking auto-expires."
+          }
+        },
+        {
+          "name": "3. Cancel Booking",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/bookings/cancel/{{booking_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["api", "bookings", "cancel", "{{booking_id}}"]
+            },
+            "description": "Cancel a pending or confirmed booking.\n\n- **Pending booking:** Releases locked seats back to available.\n- **Confirmed booking:** Initiates a refund and releases booked seats.\n\nUses `{{booking_id}}` from the Lock Seats response."
+          }
+        },
+        {
+          "name": "My Bookings (History)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/bookings/my-bookings?page=1&limit=10",
+              "host": ["{{base_url}}"],
+              "path": ["api", "bookings", "my-bookings"],
+              "query": [
+                { "key": "page", "value": "1", "description": "Page number (default: 1)" },
+                { "key": "limit", "value": "10", "description": "Results per page (default: 10)" }
+              ]
+            },
+            "description": "Get the authenticated user's booking history (paginated).\n\nReturns all bookings with movie, show, venue, and seat details.\nOrdered by most recent first."
+          }
+        },
+        {
+          "name": "Get Booking Details",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{token}}" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/bookings/{{booking_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["api", "bookings", "{{booking_id}}"]
+            },
+            "description": "Get detailed information about a specific booking.\n\nIncludes: booking status, movie details, show time, venue, seat list, and full payment history.\n\nUses `{{booking_id}}` from the Lock Seats response."
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,209 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# docker-compose.yml — Section 7: Full Production-Like Stack
+#
+# Services:
+#   nginx          — API Gateway + Load Balancer (port 80 exposed to host)
+#   express-app-1  — Express instance 1 (INSTANCE_ID=server-1)
+#   express-app-2  — Express instance 2 (INSTANCE_ID=server-2)
+#   express-app-3  — Express instance 3 (INSTANCE_ID=server-3)
+#   worker         — BullMQ background worker (separate process, no HTTP port)
+#   postgres       — PostgreSQL 16 (port 5432 exposed for local tools)
+#   redis          — Redis 7   (port 6379 exposed for local tools)
+#
+# How horizontal scaling works here:
+#   All three Express containers share the SAME PostgreSQL and Redis.
+#   Redis is the coordination layer:
+#     - Seat locks (SETNX)   — shared across all instances
+#     - BullMQ queues        — shared across all instances
+#     - Socket.IO rooms      — currently per-process (Section 11 will add Redis Adapter)
+#   PostgreSQL handles ACID transactions regardless of which instance processes them.
+#
+# Usage:
+#   docker compose --env-file server/.env up -d              # Start everything
+#   docker compose --env-file server/.env logs -f nginx      # Watch Nginx logs
+#   docker compose --env-file server/.env logs -f worker     # Watch job processing
+#   docker compose --env-file server/.env down               # Stop and remove containers
+#   docker compose --env-file server/.env down -v            # Also remove volumes (wipes DB + Redis)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ── Shared environment variables for all Express instances ────────────────────
+# Extract common env into an anchor (&express_env) then merge (<<: *express_env)
+# into each service. DRY: change once, applies everywhere.
+x-express-env: &express_env
+  NODE_ENV: production
+  PORT: 5000
+  DATABASE_URL: postgresql://user:${DB_PASSWORD:?Set DB_PASSWORD}@postgres:5432/ticketdb
+  REDIS_URL: redis://redis:6379
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET}
+  CORS_ORIGIN: http://localhost
+  SEAT_LOCK_TTL_SECONDS: 300
+  BOOKING_EXPIRY_MINUTES: 5
+
+services:
+
+  # ── Nginx: API Gateway + Load Balancer ──────────────────────────────────────
+  nginx:
+    build: ./nginx                     # Uses nginx/Dockerfile
+    container_name: ticket-nginx
+    ports:
+      - "80:80"                        # Only Nginx is exposed to host
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro   # Live-reload config
+      - ./client/dist:/usr/share/nginx/html:ro        # Built React SPA (optional)
+    depends_on:
+      express-app-1:
+        condition: service_healthy
+      express-app-2:
+        condition: service_healthy
+      express-app-3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/nginx-health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+  # ── Express Instance 1 ───────────────────────────────────────────────────────
+  express-app-1:
+    build: ./server
+    container_name: ticket-api-1
+    environment:
+      <<: *express_env               # Merge shared env
+      INSTANCE_ID: server-1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:5000/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s              # Give Node.js time to start
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+  # ── Express Instance 2 ───────────────────────────────────────────────────────
+  express-app-2:
+    build: ./server
+    container_name: ticket-api-2
+    environment:
+      <<: *express_env
+      INSTANCE_ID: server-2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:5000/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+  # ── Express Instance 3 ───────────────────────────────────────────────────────
+  express-app-3:
+    build: ./server
+    container_name: ticket-api-3
+    environment:
+      <<: *express_env
+      INSTANCE_ID: server-3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:5000/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+  # ── BullMQ Worker ─────────────────────────────────────────────────────────────
+  # Runs as a separate process — no HTTP port, only processes queue jobs.
+  # Separation of concerns: the API never blocks on slow jobs (email, cleanup).
+  worker:
+    build: ./server
+    container_name: ticket-worker
+    command: node src/jobs/worker.js  # Standalone entrypoint (see worker.js below)
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://user:${DB_PASSWORD:?Set DB_PASSWORD}@postgres:5432/ticketdb
+      REDIS_URL: redis://redis:6379
+      INSTANCE_ID: worker-1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+  # ── PostgreSQL Database ───────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ticket-postgres
+    environment:
+      POSTGRES_DB: ticketdb
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Schema is auto-applied on first container start
+      - ./server/src/config/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    ports:
+      - "5432:5432"                  # Exposed for local GUI tools (TablePlus, DBeaver)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d ticketdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+  # ── Redis ────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ticket-redis
+    command: redis-server --maxmemory 100mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redisdata:/data
+    ports:
+      - "6379:6379"                  # Exposed for local GUI tools (RedisInsight)
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - ticket-net
+
+# ── Persistent Volumes ─────────────────────────────────────────────────────────
+volumes:
+  pgdata:     # PostgreSQL data survives container restarts
+  redisdata:  # Redis RDB snapshot survives container restarts
+
+# ── Internal Network ───────────────────────────────────────────────────────────
+# All containers communicate via bridge network.
+# Only nginx (port 80) and postgres/redis (for local dev) are exposed to the host.
+networks:
+  ticket-net:
+    driver: bridge
