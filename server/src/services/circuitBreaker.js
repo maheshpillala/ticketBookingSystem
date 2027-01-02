@@ -61,7 +61,17 @@ import CircuitBreaker from 'opossum';
 async function callPaymentGateway(paymentData) {
   // Simulate network latency (200–800ms)
   const latency = 200 + Math.random() * 600;
-  await new Promise((resolve) => setTimeout(resolve, latency));
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, latency);
+    paymentData.signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(paymentData.signal.reason);
+      },
+      { once: true },
+    );
+  });
 
   // Default to success (set to 1.0 to test tripping the breaker quickly)
   const FAILURE_RATE = parseFloat(process.env.PAYMENT_FAILURE_RATE || '0');
@@ -80,14 +90,14 @@ async function callPaymentGateway(paymentData) {
 
 // ── Circuit Breaker Options ───────────────────────────────────────────────────
 const paymentBreakerOptions = {
-  timeout: 5000,                       // 5 seconds: if the call takes longer → fail
-  errorThresholdPercentage: 50,        // Trip open if 50%+ of calls fail in the rolling window
-  resetTimeout: 30000,                 // After 30s in OPEN, move to HALF-OPEN to probe
-  rollingCountTimeout: 10000,          // Rolling 10-second window for error rate calculation
-  rollingCountBuckets: 10,             // Divide window into 10 one-second buckets
-  volumeThreshold: 3,                  // Need at least 3 calls before calculating error rate
-                                       // (prevents tripping on 1 failure at startup)
-  name: 'payment-gateway',             // Used in metrics / dashboards
+  timeout: 5000, // 5 seconds: if the call takes longer → fail
+  errorThresholdPercentage: 50, // Trip open if 50%+ of calls fail in the rolling window
+  resetTimeout: 30000, // After 30s in OPEN, move to HALF-OPEN to probe
+  rollingCountTimeout: 10000, // Rolling 10-second window for error rate calculation
+  rollingCountBuckets: 10, // Divide window into 10 one-second buckets
+  volumeThreshold: 3, // Need at least 3 calls before calculating error rate
+  // (prevents tripping on 1 failure at startup)
+  name: 'payment-gateway', // Used in metrics / dashboards
 };
 
 // ── Create the breaker ────────────────────────────────────────────────────────
@@ -140,20 +150,16 @@ paymentBreaker.fallback(() => ({
 export function getCircuitBreakerStats() {
   const stats = paymentBreaker.stats;
   return {
-    state: paymentBreaker.opened
-      ? 'OPEN'
-      : paymentBreaker.halfOpen
-      ? 'HALF-OPEN'
-      : 'CLOSED',
+    state: paymentBreaker.opened ? 'OPEN' : paymentBreaker.halfOpen ? 'HALF-OPEN' : 'CLOSED',
     name: paymentBreaker.name,
     stats: {
-      successes:  stats.successes,
-      failures:   stats.failures,
-      timeouts:   stats.timeouts,
-      fallbacks:  stats.fallbacks,
-      rejects:    stats.rejects,             // Rejected while circuit was OPEN
-      fires:      stats.fires,               // Total calls attempted
-      errorRate: `${(stats.failures / (stats.fires || 1) * 100).toFixed(1)}%`,
+      successes: stats.successes,
+      failures: stats.failures,
+      timeouts: stats.timeouts,
+      fallbacks: stats.fallbacks,
+      rejects: stats.rejects, // Rejected while circuit was OPEN
+      fires: stats.fires, // Total calls attempted
+      errorRate: `${((stats.failures / (stats.fires || 1)) * 100).toFixed(1)}%`,
     },
   };
 }

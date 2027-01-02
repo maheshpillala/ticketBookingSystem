@@ -22,7 +22,7 @@
 
 import { Worker } from 'bullmq';
 import dotenv from 'dotenv';
-import { query } from '../config/db.js';
+import { reportQuery as query } from '../config/db.js';
 import { redisConnection } from '../config/redis.js';
 
 dotenv.config();
@@ -118,7 +118,7 @@ const reportWorker = new Worker(
   {
     connection: redisConnection,
     concurrency: 1,
-  }
+  },
 );
 
 // ─── Event Listeners ──────────────────────────────────────────────────────────

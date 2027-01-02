@@ -5,7 +5,7 @@ export function save(user) {
 }
 export async function api(path, body) {
   const token = session()?.accessToken;
-  const response = await fetch('/api/' + path, {
+  const response = await fetch('/api/v1/' + path, {
     method: body ? 'POST' : 'GET',
     headers: {
       ...(body ? { 'Content-Type': 'application/json' } : {}),

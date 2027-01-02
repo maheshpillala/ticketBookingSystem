@@ -1,0 +1,5 @@
+# Local-only receiver. No unsolicited email or external webhook.
+route:
+  receiver: dashboard
+receivers:
+  - name: dashboard

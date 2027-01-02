@@ -51,7 +51,7 @@ export const lockSeatsHandler = async (req, res, next) => {
  * Uses idempotency keys to prevent double-charging.
  *
  * Request body:
- *   { booking_id: "uuid", payment_method: "credit_card", idempotency_key: "unique-key" }
+ *   { booking_id: "uuid", payment_method: "demo", idempotency_key: "unique-key" }
  *
  * Response:
  *   { booking: { id, status, total_amount }, payment: { id, status, amount } }
@@ -60,15 +60,10 @@ export const confirmBookingHandler = async (req, res, next) => {
   try {
     const { booking_id, payment_method, idempotency_key } = req.body;
 
-    const result = await confirmBooking(
-      req.user.id,
-      booking_id,
-      payment_method,
-      idempotency_key
-    );
+    const result = await confirmBooking(req.user.id, booking_id, payment_method, idempotency_key);
 
-    // If idempotent (duplicate request), return 200 instead of 201
-    const statusCode = result.idempotent ? 200 : 200;
+    // A confirmation is a state transition, including a successful replay.
+    const statusCode = 200;
 
     sendSuccess(res, statusCode, result.message, result);
   } catch (err) {
@@ -102,17 +97,17 @@ export const cancelBookingHandler = async (req, res, next) => {
  * Get the authenticated user's booking history (paginated).
  *
  * Query params:
- *   ?page=1&limit=10
+ *   ?limit=10&cursor=...
  *
  * Response:
- *   { bookings: [...], pagination: { page, limit, total, total_pages } }
+ *   { bookings: [...], pagination: { limit, hasNextPage, nextCursor } }
  */
 export const getMyBookingsHandler = async (req, res, next) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.max(1, Math.min(50, parseInt(req.query.limit) || 10));
 
-    const result = await getUserBookings(req.user.id, { page, limit });
+    const result = await getUserBookings(req.user.id, { page, limit, cursor: req.query.cursor });
 
     sendSuccess(res, 200, 'Bookings retrieved successfully', result);
   } catch (err) {

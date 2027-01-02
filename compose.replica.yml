@@ -1,0 +1,32 @@
+# Optional physical PostgreSQL standby for reports. Start it only after
+# ops/prepare-replica.sh has enabled the dedicated streaming role.
+services:
+  replica:
+    image: postgres:16-alpine
+    user: postgres
+    networks: [ticket-net]
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      PGPASSWORD: ${REPLICA_PASSWORD:?Set REPLICA_PASSWORD}
+      PGDATA: /var/lib/postgresql/data
+    volumes: [standby:/var/lib/postgresql/data]
+    entrypoint: ["sh","-ec"]
+    command:
+      - |
+        chmod 0700 "$$PGDATA"
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          pg_basebackup -h postgres -U showtime_stream -D "$$PGDATA" -X stream -c fast -R
+        fi
+        exec postgres -D "$$PGDATA" -c hot_standby=on
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U user -d ticketdb"]
+      interval: 5s
+      start_period: 45s
+      retries: 12
+      timeout: 4s
+  worker:
+    environment:
+      READ_DATABASE_URL: postgresql://showtime_reports:${REPORT_PASSWORD:?Set REPORT_PASSWORD}@replica:5432/ticketdb
+volumes:
+  standby: {}

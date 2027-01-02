@@ -1,15 +1,15 @@
 /**
  * Global Error Handling Middleware
- * 
+ *
  * This is the LAST middleware in the Express pipeline. Any error thrown
  * or passed via next(err) ends up here.
- * 
+ *
  * Key design decisions:
  * - Operational errors (AppError) → send the actual message to the client
  * - Programming bugs → send generic "Internal server error" (don't leak internals)
  * - In development → include the stack trace for debugging
  * - In production → hide the stack trace
- * 
+ *
  * Express identifies this as an error handler because it has 4 parameters.
  */
 
@@ -57,9 +57,16 @@ const handleJWTErrors = (err) => {
 /**
  * Global error handler middleware
  */
-// eslint-disable-next-line no-unused-vars
+
 const errorHandler = (err, req, res, next) => {
   // Default values
+  // A database deadline is transient. Avoid exposing SQL or credentials.
+  if (['57014', '55P03', '40P01', '40001', 'ECONNREFUSED'].includes(err.code)) {
+    return res
+      .set('Retry-After', '2')
+      .status(503)
+      .json({ status: 'error', message: 'Service busy. Please retry shortly.' });
+  }
   err.statusCode = err.statusCode || 500;
   err.status = err.status || 'error';
 
@@ -106,7 +113,7 @@ const errorHandler = (err, req, res, next) => {
   }
 
   // Programming or unknown error → don't leak details
-  console.error('❌ UNEXPECTED ERROR:', err);
+  console.error('Unexpected error', err.name, err.code);
   return res.status(500).json({
     status: 'error',
     message: 'Something went wrong. Please try again later.',

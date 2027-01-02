@@ -31,6 +31,8 @@ import {
   handleValidationErrors,
 } from '../middleware/section4Validators.js';
 
+import { bookingLimiter } from '../middleware/rateLimiter.js';
+import { idempotencyMiddleware } from '../middleware/idempotency.js';
 const router = Router();
 
 // ─── All booking routes require authentication ───
@@ -43,34 +45,38 @@ const router = Router();
 router.post(
   '/lock-seats',
   verifyToken,
+  bookingLimiter,
   lockSeatsValidation,
   handleValidationErrors,
-  lockSeatsHandler
+  lockSeatsHandler,
 );
 
 /**
  * POST /api/bookings/confirm
  * Confirm booking with payment (idempotent via idempotency_key)
- * Body: { booking_id: "uuid", payment_method: "credit_card", idempotency_key: "unique-key" }
+ * Body: { booking_id: "uuid", payment_method: "demo", idempotency_key: "unique-key" }
  */
 router.post(
   '/confirm',
   verifyToken,
+  bookingLimiter,
+  (req, res, next) => {
+    req.body ??= {};
+    req.body.idempotency_key ??= req.get('Idempotency-Key');
+    next();
+  },
   confirmBookingValidation,
   handleValidationErrors,
-  confirmBookingHandler
+  idempotencyMiddleware,
+  confirmBookingHandler,
 );
 
 /**
  * GET /api/bookings/my-bookings
  * Get authenticated user's booking history (paginated)
- * Query: ?page=1&limit=10
+ * Query: ?limit=10&cursor=... (page numbers remain a legacy option)
  */
-router.get(
-  '/my-bookings',
-  verifyToken,
-  getMyBookingsHandler
-);
+router.get('/my-bookings', verifyToken, bookingLimiter, getMyBookingsHandler);
 
 /**
  * POST /api/bookings/cancel/:id
@@ -79,9 +85,10 @@ router.get(
 router.post(
   '/cancel/:id',
   verifyToken,
+  bookingLimiter,
   cancelBookingValidation,
   handleValidationErrors,
-  cancelBookingHandler
+  cancelBookingHandler,
 );
 
 /**
@@ -91,9 +98,10 @@ router.post(
 router.get(
   '/:id',
   verifyToken,
+  bookingLimiter,
   getBookingValidation,
   handleValidationErrors,
-  getBookingHandler
+  getBookingHandler,
 );
 
 export default router;

@@ -1,0 +1,40 @@
+# Keep every admin UI on loopback and all scrape endpoints inside the network.
+services:
+  express-app-1: &telemetry
+    environment: &env
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      LOKI_URL: http://loki:3100/loki/api/v1/push
+  express-app-2: *telemetry
+  express-app-3: *telemetry
+  worker: *telemetry
+  prometheus:
+    image: prom/prometheus:latest
+    networks: [ticket-net]
+    ports: ["127.0.0.1:19090:9090"]
+    volumes:
+      - ./ops/monitor/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/monitor/rules.yml:/etc/prometheus/rules.yml:ro
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    networks: [ticket-net]
+    ports: ["127.0.0.1:19093:9093"]
+    volumes:
+      - ./ops/monitor/alerts.yml:/etc/alertmanager/alertmanager.yml:ro
+  loki:
+    image: grafana/loki:3.5.0
+    networks: [ticket-net]
+  jaeger:
+    image: jaegertracing/jaeger:2.6.0
+    networks: [ticket-net]
+    ports: ["127.0.0.1:16686:16686"]
+  grafana:
+    image: grafana/grafana:latest
+    networks: [ticket-net]
+    ports: ["127.0.0.1:13000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Set GRAFANA_PASSWORD}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./ops/monitor/sources.yml:/etc/grafana/provisioning/datasources/showtime.yml:ro
+      - ./ops/monitor/dashboard.yml:/etc/grafana/provisioning/dashboards/showtime.yml:ro
+      - ./ops/monitor/showtime.json:/var/lib/grafana/dashboards/showtime.json:ro

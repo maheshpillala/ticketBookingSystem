@@ -1,0 +1,64 @@
+name: Showtime
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+        description: Publish the verified Netlify demo
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install, lint and test
+        run: |
+          npm ci
+          npm ci --prefix server
+          npm run build
+          npm run lint
+          npm test
+          npm audit --prefix server --omit=dev --audit-level=high
+      - name: Docker integration
+        run: |
+          node ops/create-env.mjs --test
+          docker compose --env-file .env.test.local up -d --build --wait
+          docker compose --env-file .env.test.local exec -T express-app-1 npm run seed
+          BOOKING_TEST_URL=http://127.0.0.1:18091 npm test
+          sleep 40
+          node --env-file=.env.test.local tests/docker.mjs
+          docker compose --env-file .env.test.local exec -T -e SHOWTIME_DISPOSABLE=yes express-app-1 node --input-type=module < tests/contention.mjs
+          docker compose --env-file .env.test.local exec -T -e SHOWTIME_DISPOSABLE=yes express-app-1 node --input-type=module < tests/recovery.mjs
+      - name: Stop disposable services
+        if: always()
+        run: if test -f .env.test.local; then docker compose --env-file .env.test.local down; fi
+  netlify:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci && npm run build
+      - name: Smoke-test the preview before publishing
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+        run: |
+          set -euo pipefail
+          deploy() { npx --yes netlify-cli@27.33.0 deploy --no-build --dir client/dist --functions netlify/functions --json "$@"; }
+          preview=$(deploy | jq -er '.deploy_url')
+          curl -fsS "$preview/api/v1/movies" | jq -e '.data.movies | length > 0'
+          deploy --prod | jq -er '.url'

@@ -9,9 +9,10 @@ const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
  * Main Redis client for caching and general use
  */
 const redis = new Redis(redisUrl, {
-  maxRetriesPerRequest: 3,
+  maxRetriesPerRequest: 1,
+  commandTimeout: 1800,
   retryStrategy(times) {
-    const delay = Math.min(times * 200, 5000); // Exponential backoff, max 5s
+    const delay = Math.floor(100 + Math.random() * Math.min(200 * 2 ** Math.min(times, 5), 4900)); // bounded exponential jitter
     console.warn(`🔄 Redis reconnecting... attempt ${times}, delay ${delay}ms`);
     return delay;
   },
@@ -51,7 +52,7 @@ export const redisConnection = {
 export const testRedisConnection = async () => {
   try {
     const pong = await redis.ping();
-    console.log('✅ Redis ping:', pong);
+
     return true;
   } catch (err) {
     console.error('❌ Redis connection failed:', err.message);

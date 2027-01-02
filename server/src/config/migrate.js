@@ -1,45 +1,49 @@
-/**
- * Database Migration Script
- * Reads schema.sql and executes it against PostgreSQL
- * Usage: npm run migrate
- */
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import 'dotenv/config';
+import { readFile, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import pg from 'pg';
-import dotenv from 'dotenv';
 
-dotenv.config();
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const { Client } = pg;
-
-async function migrate() {
-  const client = new Client({
-    connectionString: process.env.DATABASE_URL,
-  });
-
-  try {
-    console.log('🔄 Connecting to PostgreSQL...');
-    await client.connect();
-
-    const schemaPath = path.join(__dirname, 'schema.sql');
-    const schema = fs.readFileSync(schemaPath, 'utf-8');
-
-    console.log('🔄 Running migrations...');
-    await client.query(schema);
-
-    console.log('✅ Database migration completed successfully!');
-    console.log('   Tables created: users, cities, venues, screens, seats,');
-    console.log('   movies, shows, show_seats, bookings, booking_seats, payments');
-  } catch (err) {
-    console.error('❌ Migration failed:', err.message);
-    process.exit(1);
-  } finally {
-    await client.end();
+// Every API replica can boot at once. A session lock lets exactly one migrate
+// while the others wait. A failed file rolls back with its version marker.
+const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+await db.connect();
+try {
+  await db.query('SELECT pg_advisory_lock(6102830)');
+  await db.query(
+    'CREATE TABLE IF NOT EXISTS schema_versions (version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz DEFAULT now())',
+  );
+  const files = [
+    'schema.sql',
+    'migration_section5.sql',
+    ...(await readdir(new URL('./migrations/', import.meta.url)))
+      .filter((f) => /^\d+_.*\.sql$/.test(f))
+      .sort()
+      .map((f) => 'migrations/' + f),
+  ];
+  for (const version of files) {
+    const sql = await readFile(new URL(version, import.meta.url), 'utf8');
+    const checksum = createHash('sha256').update(sql).digest('hex');
+    const { rows } = await db.query('SELECT checksum FROM schema_versions WHERE version=$1', [
+      version,
+    ]);
+    if (rows[0]) {
+      if (rows[0].checksum !== checksum) throw Error('Applied migration changed: ' + version);
+      continue;
+    }
+    await db.query('BEGIN');
+    try {
+      await db.query(sql);
+      await db.query('INSERT INTO schema_versions(version,checksum) VALUES($1,$2)', [
+        version,
+        checksum,
+      ]);
+      await db.query('COMMIT');
+      console.log('Applied', version);
+    } catch (error) {
+      await db.query('ROLLBACK');
+      throw error;
+    }
   }
+} finally {
+  await db.end();
 }
-
-migrate();

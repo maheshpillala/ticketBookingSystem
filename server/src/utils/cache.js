@@ -30,17 +30,20 @@
  *   - 50x-200x speedup on cache hits
  */
 
+import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
+import { events } from '../config/observability.js';
 import redis from '../config/redis.js';
 
 // ─── TTL Constants (in seconds) ───
 
 export const CACHE_TTL = {
-  MOVIE_LIST: 300,       // 5 min  — movie lists change infrequently
-  MOVIE_DETAIL: 600,     // 10 min — individual movie details rarely change
-  SHOW_LIST: 120,        // 2 min  — new shows might be added
-  SEAT_MAP: 30,          // 30 sec — seats change frequently (locks/bookings)
-  CITY_LIST: 3600,       // 1 hour — cities almost never change
-  VENUE_LIST: 300,       // 5 min  — venues change infrequently
+  MOVIE_LIST: 300, // 5 min  — movie lists change infrequently
+  MOVIE_DETAIL: 600, // 10 min — individual movie details rarely change
+  SHOW_LIST: 120, // 2 min  — new shows might be added
+  SEAT_MAP: 30, // 30 sec — seats change frequently (locks/bookings)
+  CITY_LIST: 3600, // 1 hour — cities almost never change
+  VENUE_LIST: 300, // 5 min  — venues change infrequently
 };
 
 // ─── Cache Key Generators ───
@@ -116,7 +119,7 @@ export const cacheSet = async (key, ttl, value) => {
  */
 export const cacheDel = async (key) => {
   try {
-    await redis.del(key);
+    await redis.del(key, 'refresh:' + key, 'stale:' + key);
   } catch (err) {
     console.warn(`⚠️  Cache DEL failed for key "${key}":`, err.message);
   }
@@ -135,6 +138,12 @@ export const cacheDel = async (key) => {
  * @returns {number} Number of keys deleted
  */
 export const invalidatePattern = async (pattern) => {
+  const [count] = await Promise.all(
+    [pattern, 'refresh:' + pattern, 'stale:' + pattern].map(scanDelete),
+  );
+  return count;
+};
+const scanDelete = async (pattern) => {
   try {
     let cursor = '0';
     let deletedCount = 0;
@@ -179,32 +188,74 @@ export const invalidatePattern = async (pattern) => {
  * @param {Function} fetchFn - Async function that fetches data from the source (DB)
  * @returns {any} The data (from cache or freshly fetched)
  */
-export const cacheAside = async (key, ttl, fetchFn) => {
-  // 1. Try cache first
+// Coalesce misses inside a process, then across replicas. The short lease
+// bounds waiting if the refresher crashes. Only film metadata can be stale.
+const flights = new Map();
+async function refresh(key, ttl, load, stale) {
+  const owner = randomUUID(),
+    lock = 'refresh:' + key;
+  let held = false;
+  try {
+    held = await redis.set(lock, owner, 'PX', 5000, 'NX').catch(() => false);
+    if (!held) {
+      if (stale) return { ...stale, _fromCache: true };
+      for (let i = 0; i < 6 && redis.status === 'ready'; i++) {
+        await wait(30 * (i + 1));
+        const item = await cacheGet(key);
+        if (item) return { ...item, _fromCache: true };
+      }
+    }
+    const data = await load();
+    // Invalidation deletes the lease too. A slow read then cannot repopulate
+    // an entry after an admin edit or a concurrent seat update.
+    if (held)
+      await redis
+        .eval(
+          "if redis.call('get',KEYS[1])==ARGV[1] then redis.call('setex',KEYS[2],ARGV[2],ARGV[3]); if ARGV[4]=='1' then redis.call('setex',KEYS[3],ARGV[2]+60,ARGV[3]) end end",
+          3,
+          lock,
+          key,
+          'stale:' + key,
+          owner,
+          Math.max(1, Math.floor(ttl * (0.9 + 0.1 * Math.random()))),
+          JSON.stringify(data),
+          key.startsWith('movie') ? '1' : '0',
+        )
+        .catch(() => {});
+    return { ...data, _fromCache: false };
+  } finally {
+    if (held)
+      await redis
+        .eval(
+          "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end",
+          1,
+          lock,
+          owner,
+        )
+        .catch(() => {});
+  }
+}
+export async function cacheAside(key, ttl, load) {
   const cached = await cacheGet(key);
   if (cached !== null) {
+    events.inc({ event: 'cache_hit' });
     return { ...cached, _fromCache: true };
   }
+  events.inc({ event: 'cache_miss' });
+  const stale = key.startsWith('movie') ? await cacheGet('stale:' + key) : null;
+  if (!flights.has(key))
+    flights.set(
+      key,
+      refresh(key, ttl, load, stale).finally(() => flights.delete(key)),
+    );
+  const promise = flights.get(key);
+  if (stale) {
+    promise.catch(() => {});
+    return { ...stale, _fromCache: true };
+  }
+  return promise;
+}
 
-  // 2. Cache miss → fetch from source
-  const freshData = await fetchFn();
-
-  // 3. Store in cache (non-blocking — don't await if you want fire-and-forget)
-  await cacheSet(key, ttl, freshData);
-
-  return { ...freshData, _fromCache: false };
-};
-
-/**
- * Get cache statistics for monitoring
- *
- * Returns basic Redis info useful for debugging:
- * - Total keys in the DB
- * - Memory usage
- * - Connected clients
- *
- * @returns {object} Cache stats
- */
 export const getCacheStats = async () => {
   try {
     const info = await redis.info('memory');

@@ -15,7 +15,7 @@
 #   Redis is the coordination layer:
 #     - Seat locks (SETNX)   — shared across all instances
 #     - BullMQ queues        — shared across all instances
-#     - Socket.IO rooms      — currently per-process (Section 11 will add Redis Adapter)
+#     - Socket.IO rooms      — Redis adapter broadcasts across API replicas
 #   PostgreSQL handles ACID transactions regardless of which instance processes them.
 #
 # Usage:
@@ -37,7 +37,10 @@ x-express-env: &express_env
   REDIS_URL: redis://redis:6379
   JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
   JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET}
-  CORS_ORIGIN: http://localhost
+  CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost}
+  SANDBOX_WEBHOOK_SECRET: ${SANDBOX_WEBHOOK_SECRET:-}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_SERVICE_NAME: showtime-api
   JWT_EXPIRES_IN: 12h
   SEAT_LOCK_TTL_SECONDS: 300
   BOOKING_EXPIRY_MINUTES: 5
@@ -47,9 +50,8 @@ services:
   # ── Nginx: API Gateway + Load Balancer ──────────────────────────────────────
   nginx:
     build: ./nginx                     # Uses nginx/Dockerfile
-    container_name: ticket-nginx
     ports:
-      - "80:80"                        # Only Nginx is exposed to host
+      - "${SHOWTIME_HTTP:-80}:80"                        # Only Nginx is exposed to host
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro   # Live-reload config
       - ./client/dist:/usr/share/nginx/html:ro        # Built React SPA (optional)
@@ -72,7 +74,8 @@ services:
   # ── Express Instance 1 ───────────────────────────────────────────────────────
   express-app-1:
     build: ./server
-    container_name: ticket-api-1
+    stop_grace_period: 30s
+    command: ["sh","-c","node src/config/migrate.js && exec node src/app.js"]
     environment:
       <<: *express_env               # Merge shared env
       INSTANCE_ID: server-1
@@ -94,7 +97,8 @@ services:
   # ── Express Instance 2 ───────────────────────────────────────────────────────
   express-app-2:
     build: ./server
-    container_name: ticket-api-2
+    stop_grace_period: 30s
+    command: ["sh","-c","node src/config/migrate.js && exec node src/app.js"]
     environment:
       <<: *express_env
       INSTANCE_ID: server-2
@@ -116,7 +120,8 @@ services:
   # ── Express Instance 3 ───────────────────────────────────────────────────────
   express-app-3:
     build: ./server
-    container_name: ticket-api-3
+    stop_grace_period: 30s
+    command: ["sh","-c","node src/config/migrate.js && exec node src/app.js"]
     environment:
       <<: *express_env
       INSTANCE_ID: server-3
@@ -140,13 +145,17 @@ services:
   # Separation of concerns: the API never blocks on slow jobs (email, cleanup).
   worker:
     build: ./server
-    container_name: ticket-worker
-    command: node src/jobs/worker.js  # Standalone entrypoint (see worker.js below)
+    stop_grace_period: 30s
+    command: ["sh","-c","node src/config/migrate.js && exec node src/jobs/worker.js"]  # Standalone entrypoint (see worker.js below)
     environment:
       NODE_ENV: production
       DATABASE_URL: postgresql://user:${DB_PASSWORD:?Set DB_PASSWORD}@postgres:5432/ticketdb
       REDIS_URL: redis://redis:6379
       INSTANCE_ID: worker-1
+      AUTO_SEED: ${AUTO_SEED:-false}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: showtime-worker
+      READ_DATABASE_URL: ${READ_DATABASE_URL:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -159,7 +168,6 @@ services:
   # ── PostgreSQL Database ───────────────────────────────────────────────────────
   postgres:
     image: postgres:16-alpine
-    container_name: ticket-postgres
     environment:
       POSTGRES_DB: ticketdb
       POSTGRES_USER: user
@@ -169,7 +177,7 @@ services:
       # Schema is auto-applied on first container start
       - ./server/src/config/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
     ports:
-      - "127.0.0.1:5432:5432"                  # Exposed for local GUI tools (TablePlus, DBeaver)
+      - "127.0.0.1:${SHOWTIME_PG_PORT:-5432}:5432"                  # Exposed for local GUI tools (TablePlus, DBeaver)
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U user -d ticketdb"]
       interval: 10s
@@ -182,12 +190,11 @@ services:
   # ── Redis ────────────────────────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
-    container_name: ticket-redis
-    command: redis-server --maxmemory 100mb --maxmemory-policy noeviction
+    command: redis-server --appendonly yes --maxmemory 100mb --maxmemory-policy noeviction
     volumes:
       - redisdata:/data
     ports:
-      - "127.0.0.1:6379:6379"                  # Exposed for local GUI tools (RedisInsight)
+      - "127.0.0.1:${SHOWTIME_REDIS_PORT:-6379}:6379"                  # Exposed for local GUI tools (RedisInsight)
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s

@@ -1,12 +1,12 @@
 /**
  * Auth Service — Business Logic Layer
- * 
+ *
  * Contains all authentication-related business logic, separated from
  * the HTTP layer (controller). This separation means:
  * - Controllers handle HTTP (req/res, status codes)
  * - Services handle business rules (hashing, token generation, DB queries)
  * - Services can be reused by other services, jobs, tests, etc.
- * 
+ *
  * Token Strategy:
  * ┌─────────────────────────────────────────────────────────────┐
  * │  Access Token (short-lived, 15 min)                        │
@@ -21,7 +21,7 @@
  * │  - Stored in DB so it can be revoked (logout)              │
  * │  - On refresh → old refresh token invalidated (rotation)   │
  * └─────────────────────────────────────────────────────────────┘
- * 
+ *
  * Why refresh token rotation?
  * If an attacker steals a refresh token and uses it, the real user's
  * next refresh attempt will fail (token already used). This signals
@@ -42,11 +42,9 @@ const SALT_ROUNDS = 12; // bcrypt salt rounds — 12 is a good balance of securi
  * @returns {string} JWT token
  */
 const generateAccessToken = (user) => {
-  return jwt.sign(
-    { id: user.id, email: user.email, role: user.role },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '15m' }
-  );
+  return jwt.sign({ id: user.id, email: user.email, role: user.role }, process.env.JWT_SECRET, {
+    expiresIn: process.env.JWT_EXPIRES_IN || '15m',
+  });
 };
 
 /**
@@ -55,32 +53,27 @@ const generateAccessToken = (user) => {
  * @returns {string} JWT token
  */
 const generateRefreshToken = (user) => {
-  return jwt.sign(
-    { id: user.id, tokenId: crypto.randomUUID() },
-    process.env.JWT_REFRESH_SECRET,
-    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d' }
-  );
+  return jwt.sign({ id: user.id, tokenId: crypto.randomUUID() }, process.env.JWT_REFRESH_SECRET, {
+    expiresIn: process.env.JWT_REFRESH_EXPIRES_IN || '7d',
+  });
 };
 
 /**
  * Register a new user
- * 
+ *
  * Flow:
  * 1. Check if email already exists → 409 Conflict
  * 2. Hash password with bcrypt (12 rounds)
  * 3. Insert user into DB
  * 4. Generate access + refresh tokens
  * 5. Return user data (without password_hash)
- * 
+ *
  * @param {object} userData - { name, email, password, phone }
  * @returns {object} { user, accessToken, refreshToken }
  */
 export const registerUser = async ({ name, email, password, phone }) => {
   // 1. Check for existing user
-  const existingUser = await query(
-    'SELECT id FROM users WHERE email = $1',
-    [email]
-  );
+  const existingUser = await query('SELECT id FROM users WHERE email = $1', [email]);
 
   if (existingUser.rows.length > 0) {
     throw new AppError('An account with this email already exists.', 409);
@@ -96,7 +89,7 @@ export const registerUser = async ({ name, email, password, phone }) => {
     `INSERT INTO users (name, email, password_hash, phone, role)
      VALUES ($1, $2, $3, $4, 'user')
      RETURNING id, name, email, phone, role, created_at`,
-    [name, email, passwordHash, phone || null]
+    [name, email, passwordHash, phone || null],
   );
 
   const user = result.rows[0];
@@ -114,16 +107,16 @@ export const registerUser = async ({ name, email, password, phone }) => {
 
 /**
  * Login an existing user
- * 
+ *
  * Flow:
  * 1. Find user by email → 401 if not found
  * 2. Compare password with hash → 401 if wrong
  * 3. Generate access + refresh tokens
  * 4. Return user data
- * 
+ *
  * Security note: We use the same error message for "user not found" and
  * "wrong password" to prevent email enumeration attacks.
- * 
+ *
  * @param {object} credentials - { email, password }
  * @returns {object} { user, accessToken, refreshToken }
  */
@@ -131,7 +124,7 @@ export const loginUser = async ({ email, password }) => {
   // 1. Find user
   const result = await query(
     'SELECT id, name, email, password_hash, phone, role, created_at FROM users WHERE email = $1',
-    [email]
+    [email],
   );
 
   if (result.rows.length === 0) {
@@ -164,14 +157,14 @@ export const loginUser = async ({ email, password }) => {
 
 /**
  * Get user profile by ID
- * 
+ *
  * @param {string} userId - UUID of the user
  * @returns {object} User profile (without password_hash)
  */
 export const getUserProfile = async (userId) => {
   const result = await query(
     'SELECT id, name, email, phone, role, created_at, updated_at FROM users WHERE id = $1',
-    [userId]
+    [userId],
   );
 
   if (result.rows.length === 0) {
@@ -183,10 +176,10 @@ export const getUserProfile = async (userId) => {
 
 /**
  * Update user profile
- * 
+ *
  * Only allows updating name and phone. Email and password changes
  * require separate, more secure flows (email verification, old password check).
- * 
+ *
  * @param {string} userId - UUID of the user
  * @param {object} updates - { name?, phone? }
  * @returns {object} Updated user profile
@@ -217,7 +210,7 @@ export const updateUserProfile = async (userId, { name, phone }) => {
   const result = await query(
     `UPDATE users SET ${fields.join(', ')} WHERE id = $${paramIndex}
      RETURNING id, name, email, phone, role, created_at, updated_at`,
-    values
+    values,
   );
 
   if (result.rows.length === 0) {
@@ -229,15 +222,15 @@ export const updateUserProfile = async (userId, { name, phone }) => {
 
 /**
  * Refresh access token using a refresh token
- * 
+ *
  * Implements refresh token rotation:
  * 1. Verify the refresh token
  * 2. Check that the user still exists
  * 3. Issue a NEW access token + NEW refresh token
- * 4. (In production: invalidate the old refresh token in DB)
- * 
+ * 4. Persist the old token ID until expiry
+ *
  * This prevents replay attacks — each refresh token can only be used once.
- * 
+ *
  * @param {string} refreshToken - The refresh JWT
  * @returns {object} { accessToken, refreshToken }
  */
@@ -247,10 +240,7 @@ export const refreshAccessToken = async (refreshToken) => {
     const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
 
     // 2. Check user exists
-    const result = await query(
-      'SELECT id, email, role FROM users WHERE id = $1',
-      [decoded.id]
-    );
+    const result = await query('SELECT id, email, role FROM users WHERE id = $1', [decoded.id]);
 
     if (result.rows.length === 0) {
       throw new AppError('User not found.', 401);
@@ -258,6 +248,12 @@ export const refreshAccessToken = async (refreshToken) => {
 
     const user = result.rows[0];
 
+    // A UNIQUE insert is a single-use claim even across concurrent replicas.
+    const claim = await query(
+      'INSERT INTO used_refresh_tokens VALUES($1,to_timestamp($2)) ON CONFLICT DO NOTHING RETURNING token_id',
+      [decoded.tokenId, decoded.exp],
+    );
+    if (!claim.rowCount) throw new AppError('Refresh token already used.', 401);
     // 3. Generate new token pair (rotation)
     const newAccessToken = generateAccessToken(user);
     const newRefreshToken = generateRefreshToken(user);

@@ -1,6 +1,13 @@
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { films, rows, venues, schedule, validateSelection, nextStatus } from '../src/domain/cinema.js';
+import {
+  films,
+  rows,
+  venues,
+  schedule,
+  validateSelection,
+  nextStatus,
+} from '../src/domain/cinema.js';
 import AppError from '../src/utils/AppError.js';
 
 const derive = promisify(scrypt);
@@ -37,7 +44,12 @@ async function authenticate(store, action, input) {
     )
       fail('Enter a name and use upper and lowercase letters and a number.');
     const salt = random();
-    account = { id: randomUUID(), name, salt, hash: (await derive(password, salt, 64)).toString('hex') };
+    account = {
+      id: randomUUID(),
+      name,
+      salt,
+      hash: (await derive(password, salt, 64)).toString('hex'),
+    };
     if (!(await store.setJSON(key, account, { onlyIfNew: true })).modified)
       fail('Email already registered. Sign in instead.', 409);
   } else {
@@ -113,7 +125,8 @@ async function ledger(store, write, run) {
 }
 
 async function dispatch(store, request) {
-  const path = new URL(request.url).pathname.replace(/^\/api\//, '');
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/^\/api\/(?:v1\/)?/, '');
   const post = request.method === 'POST';
   if (!post && request.method !== 'GET') fail('Unsupported method.', 405);
   let input = {};
@@ -144,11 +157,28 @@ async function dispatch(store, request) {
   }
   const token = request.headers.get('authorization')?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
   const session = token && (await store.get('sessions/' + digest(token), { type: 'json' }));
-  if (!session || session.expires <= Date.now()) fail('Session expired. Please sign in again.', 401);
+  if (!session || session.expires <= Date.now())
+    fail('Session expired. Please sign in again.', 401);
   const owner = session.id;
   return ledger(store, post, (bookings) => {
-    if (!post && path === 'bookings/my-bookings')
-      return { bookings: bookings.filter((b) => b.owner === owner).slice(0, 50) };
+    if (!post && path === 'bookings/my-bookings') {
+      // Blobs holds a newest-first array. Use a stable booking ID as the
+      // continuation token. Only the SQL backend gets indexed seeks.
+      const mine = bookings.filter((b) => b.owner === owner);
+      const cursor = url.searchParams.get('cursor');
+      const limit = Math.min(
+        50,
+        Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 10),
+      );
+      const start = cursor ? mine.findIndex((b) => b.id === cursor) + 1 : 0;
+      if (cursor && !start) fail('History changed. Refresh My tickets.', 400);
+      const page = mine.slice(start, start + limit),
+        more = start + limit < mine.length;
+      return {
+        bookings: page,
+        pagination: { limit, hasNextPage: more, nextCursor: more ? page.at(-1).id : null },
+      };
+    }
     if (post && path === 'bookings/lock-seats') {
       const show = getShow(input.show_id);
       const ids = input.show_seat_ids;
@@ -190,6 +220,12 @@ async function dispatch(store, request) {
         fail('Use demo payment with a valid request ID.');
       if (booking.status === 'confirmed' && booking.key === input.idempotency_key)
         return { booking, idempotent: true, payment: { status: 'success' } };
+      if (
+        bookings.some(
+          (b) => b.owner === owner && b.id !== booking.id && b.key === input.idempotency_key,
+        )
+      )
+        fail('Payment key already used.', 409);
       booking.key = input.idempotency_key;
     }
     booking.status = nextStatus(booking, cancel ? 'cancel' : 'confirm');
@@ -199,8 +235,13 @@ async function dispatch(store, request) {
 }
 
 export async function handle(request, store) {
+  // One identifier for support. Never log request bodies or bearer tokens.
+  const traceId = randomBytes(16).toString('hex');
   const reply = (body, status) =>
-    Response.json(body, { status, headers: { 'Cache-Control': 'private, no-store' } });
+    Response.json(body, {
+      status,
+      headers: { 'Cache-Control': 'private, no-store', 'X-Trace-Id': traceId },
+    });
   try {
     const data = await dispatch(store, request);
     return reply(
@@ -210,7 +251,10 @@ export async function handle(request, store) {
   } catch (error) {
     if (error instanceof AppError)
       return reply({ status: 'fail', message: error.message }, error.statusCode);
-    console.error('Booking storage error', error.name, error.status);
-    return reply({ status: 'error', message: 'Booking service unavailable. Try again shortly.' }, 503);
+    console.error('Booking storage error', traceId, error.name, error.status);
+    return reply(
+      { status: 'error', message: 'Booking service unavailable. Try again shortly.' },
+      503,
+    );
   }
 }

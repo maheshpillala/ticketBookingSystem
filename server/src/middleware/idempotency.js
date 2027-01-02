@@ -1,116 +1,92 @@
-/**
- * middleware/idempotency.js — Section 7: Idempotency for Payments
- *
- * PROBLEM
- * -------
- * A user clicks "Pay" and the network times out. Their browser retries
- * automatically (or they click again). Without idempotency, two charges
- * hit the payment gateway for the same booking.
- *
- * SOLUTION: Idempotency Keys
- * --------------------------
- * The client generates a unique UUID before initiating payment and sends it
- * as the `Idempotency-Key` request header.
- *
- * Flow:
- *   1. Client generates idempotencyKey = uuid()
- *   2. Client sends POST /api/payments  { ..., idempotencyKey }
- *      with header Idempotency-Key: <same-uuid>
- *   3. This middleware checks Redis for the key:
- *      a. Not found → allow through, store response in Redis after handler returns
- *      b. Found     → return the CACHED response immediately (no re-charge)
- *
- * REDIS KEY
- *   Pattern: idempotency:{idempotencyKey}
- *   TTL:     24 hours (enough to cover any payment retry scenario)
- *
- * NOTES
- * -----
- *   • The DB also has UNIQUE constraint on payments.idempotency_key — double safety.
- *   • This middleware is applied ONLY to payment routes (not all routes).
- *   • If Redis is down, we fail OPEN (allow the request) and rely on the DB constraint.
- */
-
+import { createHash, randomUUID } from 'node:crypto';
+import { query } from '../config/db.js';
+import { log } from '../config/observability.js';
 import redis from '../config/redis.js';
+import AppError from '../utils/AppError.js';
 
-const IDEMPOTENCY_TTL = 24 * 60 * 60; // 24 hours in seconds
-const IDEMPOTENCY_PREFIX = 'idempotency:';
-
-/**
- * idempotencyMiddleware
- *
- * Wrap around payment POST endpoints. Uses the Idempotency-Key header
- * (or body field) to detect and short-circuit duplicate requests.
- *
- * @param {import('express').Request}  req
- * @param {import('express').Response} res
- * @param {import('express').NextFunction} next
- */
+// SET NX protects concurrent requests. The payment UNIQUE constraint and row
+// lock remain authoritative even after a crash, timeout or Redis eviction.
 export async function idempotencyMiddleware(req, res, next) {
-  // Accept the key from header (preferred) or body field
-  const idempotencyKey =
-    req.headers['idempotency-key'] || req.body?.idempotency_key;
-
-  // If no key provided — skip (some endpoints may not require idempotency)
-  if (!idempotencyKey) {
-    return next();
-  }
-
-  // Validate format — must be a non-empty string ≤ 128 chars
-  if (typeof idempotencyKey !== 'string' || idempotencyKey.length > 128) {
-    return res.status(400).json({
-      status: 'fail',
-      error: 'INVALID_IDEMPOTENCY_KEY',
-      message: 'Idempotency-Key must be a string of max 128 characters.',
-    });
-  }
-
-  const redisKey = `${IDEMPOTENCY_PREFIX}${req.user.id}:${req.path}:${idempotencyKey}`;
-
+  req.body ??= {};
+  const key = req.get('Idempotency-Key') || req.body?.idempotency_key;
+  if (
+    !/^[\w-]{8,128}$/.test(key || '') ||
+    typeof key !== 'string' ||
+    (req.body.idempotency_key && req.body.idempotency_key !== key)
+  )
+    return next(new AppError('Provide one valid idempotency key.', 400));
+  req.body.idempotency_key = key;
+  const hash = (v) => createHash('sha256').update(v).digest('hex');
+  const slot = 'idem:v2:' + hash(JSON.stringify([req.user.id, req.baseUrl, req.path, key]));
+  const fingerprint = hash(
+    JSON.stringify([
+      req.body.booking_id,
+      req.body.payment_method,
+      req.body.amount,
+      req.body.method,
+    ]),
+  );
+  const pending = JSON.stringify({ owner: randomUUID(), fingerprint });
   try {
-    // Check if we've already processed this key
-    const cached = await redis.get(redisKey);
-
-    if (cached) {
-      // ── Duplicate request: return the stored response ──────────────────
-      const { statusCode, body } = JSON.parse(cached);
-
-      // Add header so client knows this was a cached response
-      res.setHeader('Idempotent-Replayed', 'true');
-      return res.status(statusCode).json(body);
+    if (!(await redis.set(slot, pending, 'EX', 30, 'NX'))) {
+      const found = JSON.parse((await redis.get(slot)) || 'null');
+      if (found && found.fingerprint !== fingerprint)
+        return next(new AppError('Key reused with a different request.', 409));
+      if (!found?.body)
+        return res
+          .set('Retry-After', '1')
+          .status(409)
+          .json({ status: 'fail', message: 'Request processing. Retry shortly.' });
+      return res.set('Idempotent-Replayed', 'true').status(found.status).json(found.body);
     }
-
-    // ── First-time request: intercept res.json to capture the response ──
-    // We monkey-patch res.json so we can store the response AFTER the
-    // handler runs, without changing any controller code.
-    const originalJson = res.json.bind(res);
-
-    res.json = async (body) => {
-      // Store {statusCode, body} in Redis with TTL
-      try {
-        await redis.setex(
-          redisKey,
-          IDEMPOTENCY_TTL,
-          JSON.stringify({ statusCode: res.statusCode, body }),
-        );
-      } catch (cacheErr) {
-        // Non-fatal: log but don't block the response
-        console.error('[Idempotency] Failed to cache response:', cacheErr.message);
-      }
-
-      // Call the original res.json to actually send the response
-      return originalJson(body);
+    // Cold cache after a Redis restart. Check durable receipts before calling
+    // even the simulated provider. The same key cannot change amounts or seats.
+    const prior = (
+      await query(
+        'SELECT fingerprint,status,body FROM response_replays WHERE slot=$1 AND expires_at>now()',
+        [slot],
+      )
+    ).rows[0];
+    if (prior) {
+      await redis.eval(
+        "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end",
+        1,
+        slot,
+        pending,
+      );
+      if (prior.fingerprint !== fingerprint)
+        return next(new AppError('Key reused with a different request.', 409));
+      return res.set('Idempotent-Replayed', 'true').status(prior.status).json(prior.body);
+    }
+    // Compare the owner before replacing or deleting. A delayed response must
+    // never overwrite the next caller's lease. Transient failures stay retryable.
+    const send = res.json.bind(res);
+    res.json = (body) => {
+      const reply =
+        res.statusCode < 300 ? JSON.stringify({ fingerprint, body, status: res.statusCode }) : '';
+      const persist = reply
+        ? query(
+            'INSERT INTO response_replays(slot,fingerprint,status,body) VALUES ($1,$2,$3,$4) ON CONFLICT(slot) DO UPDATE SET fingerprint=excluded.fingerprint,status=excluded.status,body=excluded.body,expires_at=excluded.expires_at WHERE response_replays.expires_at<=now()',
+            [slot, fingerprint, res.statusCode, body],
+          )
+        : Promise.resolve();
+      persist
+        .catch(() => log.warn('Replay store unavailable'))
+        .then(() =>
+          redis.eval(
+            "if redis.call('GET',KEYS[1])==ARGV[1] then if ARGV[2]=='' then return redis.call('DEL',KEYS[1]) else return redis.call('SET',KEYS[1],ARGV[2],'EX',86400) end end",
+            1,
+            slot,
+            pending,
+            reply,
+          ),
+        )
+        .catch(() => {})
+        .finally(() => send(body));
+      return res;
     };
-
-    // Attach key to req so controllers can use it (e.g., store in DB)
-    req.idempotencyKey = idempotencyKey;
-
     next();
-  } catch (err) {
-    // Redis error — fail open: allow the request through.
-    // The DB UNIQUE constraint on idempotency_key is the safety net.
-    console.error('[Idempotency] Redis error, failing open:', err.message);
-    req.idempotencyKey = idempotencyKey;
-    next();
+  } catch {
+    next(new AppError('Idempotency store unavailable.', 503));
   }
 }

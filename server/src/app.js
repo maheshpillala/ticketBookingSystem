@@ -1,9 +1,15 @@
 import express from 'express';
-import { createServer } from 'http';           // Section 6: needed for Socket.IO
+import { createServer } from 'http'; // Section 6: needed for Socket.IO
 import { Server as SocketIOServer } from 'socket.io'; // Section 6: real-time
 import cors from 'cors';
 import helmet from 'helmet';
-import morgan from 'morgan';
+import swagger from 'swagger-ui-express';
+import openapi from './config/openapi.js';
+import { webhook } from './services/gateway.js';
+import { observe, metrics, provider, log } from './config/observability.js';
+import pool, { replica } from './config/db.js';
+import { allQueues } from './queues/all.js';
+let draining = false;
 import dotenv from 'dotenv';
 
 import { testConnection } from './config/db.js';
@@ -12,10 +18,10 @@ import { testRedisConnection } from './config/redis.js';
 // ─── Section 2 imports ───
 import authRoutes from './routes/authRoutes.js';
 import errorHandler from './middleware/errorHandler.js';
-import { globalLimiter, bookingLimiter } from './middleware/rateLimiter.js';
+import { globalLimiter } from './middleware/rateLimiter.js';
 
 // ─── Section 7 imports ───
-import { sanitizeBody }          from './middleware/sanitize.js';
+import { sanitizeBody } from './middleware/sanitize.js';
 import { idempotencyMiddleware } from './middleware/idempotency.js';
 import { verifyToken, authorize } from './middleware/auth.js';
 import redis from './config/redis.js';
@@ -39,11 +45,10 @@ import { getCacheStats } from './utils/cache.js';
 import { initSocket } from './services/socketService.js';
 import adminJobsRoutes from './routes/adminJobsRoutes.js';
 
-
 dotenv.config();
 
 const app = express();
-const httpServer = createServer(app);  // Section 6: wrap Express with Node HTTP server
+const httpServer = createServer(app); // Section 6: wrap Express with Node HTTP server
 const PORT = process.env.PORT || 5000;
 
 // ─── Section 7: Trust Proxy ───
@@ -63,7 +68,9 @@ const io = new SocketIOServer(httpServer, {
     credentials: true,
   },
 });
-io.adapter(createAdapter(redis.duplicate(), redis.duplicate()));
+const pub = redis.duplicate(),
+  sub = redis.duplicate();
+io.adapter(createAdapter(pub, sub));
 initSocket(io); // Register connection/join-show/leave-show handlers
 
 // ─── Middleware Stack ───
@@ -72,24 +79,39 @@ initSocket(io); // Register connection/join-show/leave-show handlers
 // Security headers (Helmet sets 15+ HTTP headers to prevent common attacks)
 app.use(helmet());
 
-
 // Section 5: Response time tracking (measures before/after caching impact)
 app.use(responseTimeLogger);
 
 // CORS — allow frontend origin with credentials (cookies)
-app.use(cors({
-  origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
-  credentials: true,
-}));
+app.use(
+  cors({
+    origin: process.env.CORS_ORIGIN || 'http://localhost:5173',
+    credentials: true,
+  }),
+);
 
-// Request logging (dev format: colored, concise)
-app.use(morgan('dev'));
+// Traces, structured logs and bounded metric labels.
+app.use(observe);
+// Existing clients keep /api. Normalize v1 before applying limits so aliases
+// cannot multiply a caller's quota or split an idempotency scope.
+app.use((req, res, next) => {
+  req.url = req.url.replace(/^\/api\/v1(?=\/|$)/, '/api');
+  next();
+});
+app.get('/metrics', metrics);
+app.get('/openapi.json', (req, res) => res.json(openapi));
+app.use(
+  '/api-docs',
+  swagger.serve,
+  swagger.setup(openapi, { swaggerOptions: { validatorUrl: null } }),
+);
 
-// Global rate limiter — 100 requests per 15 minutes per IP
+// Sliding window shared by every API replica.
 app.use(globalLimiter);
 
-// JSON body parser (10MB limit for potential file uploads)
-app.use(express.json({ limit: '10mb' }));
+// Verify signed webhooks over raw bytes before normal JSON parsing.
+app.post('/api/webhooks/sandbox', express.raw({ type: 'application/json', limit: '8kb' }), webhook);
+app.use(express.json({ limit: '64kb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Section 7: Input sanitization — MUST come AFTER body parser so req.body is parsed.
@@ -110,7 +132,7 @@ app.get('/health/ready', async (req, res) => {
   const dbOk = await testConnection();
   const redisOk = await testRedisConnection();
 
-  const isReady = dbOk && redisOk;
+  const isReady = !draining && dbOk && redisOk;
   res.status(isReady ? 200 : 503).json({
     status: isReady ? 'ready' : 'not ready',
     instance: INSTANCE_ID,
@@ -153,17 +175,18 @@ app.get('/api', (req, res) => {
 app.use('/api/auth', authRoutes);
 
 // ── Core API routes (Section 3) ──
-app.use('/api/movies', movieRoutes);             // GET/POST/PUT/DELETE /api/movies
+app.use('/api/movies', movieRoutes); // GET/POST/PUT/DELETE /api/movies
 app.use('/api/movies/:id/shows', movieShowRoutes); // GET /api/movies/:id/shows
-app.use('/api/cities', (req, res, next) => {     // GET /api/cities (forwarded to venue router)
-  req.url = '/cities' + req.url;                 // Prepend /cities so the venue router matches
+app.use('/api/cities', (req, res, next) => {
+  // GET /api/cities (forwarded to venue router)
+  req.url = '/cities' + req.url; // Prepend /cities so the venue router matches
   venueRoutes(req, res, next);
 });
-app.use('/api/venues', venueRoutes);             // GET/POST /api/venues, GET/POST /api/venues/:id/screens
-app.use('/api/shows', showRoutes);               // GET /api/shows/:id/seats, POST /api/shows
+app.use('/api/venues', venueRoutes); // GET/POST /api/venues, GET/POST /api/venues/:id/screens
+app.use('/api/shows', showRoutes); // GET /api/shows/:id/seats, POST /api/shows
 
 // ── Booking routes (Section 4 + Section 7) ──
-app.use('/api/bookings', bookingLimiter, bookingRoutes);
+app.use('/api/bookings', bookingRoutes);
 
 // ── Cache stats (Section 5) ──
 app.get('/api/cache/stats', verifyToken, authorize('admin'), async (req, res) => {
@@ -176,7 +199,7 @@ app.get('/api/cache/stats', verifyToken, authorize('admin'), async (req, res) =>
 });
 
 // ── Admin job management (Section 6) ──
-app.use('/api/admin/jobs', adminJobsRoutes);    // GET stats/failed | POST :queue/:id/retry | DELETE :queue/:id
+app.use('/api/admin/jobs', adminJobsRoutes); // GET stats/failed | POST :queue/:id/retry | DELETE :queue/:id
 
 // ── Section 7: Circuit Breaker Stats ──
 // Admin endpoint to view circuit breaker state (CLOSED/OPEN/HALF-OPEN)
@@ -235,28 +258,24 @@ app.use((req, res) => {
 // Must be AFTER all routes — Express uses the 4-param signature to identify error middleware
 app.use(errorHandler);
 
-// ─── Start Server (Section 6: httpServer instead of app.listen) ───
-httpServer.listen(PORT, async () => {
-  console.log(`\n🚀 Server [${INSTANCE_ID}] running on port ${PORT}`);
-  console.log(`   Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`   Health:         http://localhost:${PORT}/health`);
-  console.log(`   API:            http://localhost:${PORT}/api`);
-  console.log(`   Auth:           http://localhost:${PORT}/api/auth`);
-  console.log(`   Movies:         http://localhost:${PORT}/api/movies`);
-  console.log(`   Cities:         http://localhost:${PORT}/api/cities`);
-  console.log(`   Venues:         http://localhost:${PORT}/api/venues`);
-  console.log(`   Shows:          http://localhost:${PORT}/api/shows`);
-  console.log(`   Bookings:       http://localhost:${PORT}/api/bookings`);
-  console.log(`   Payments:       http://localhost:${PORT}/api/payments`);
-  console.log(`   Admin Jobs:     http://localhost:${PORT}/api/admin/jobs/stats`);
-  console.log(`   Circuit Breaker:http://localhost:${PORT}/api/circuit-breaker/stats`);
-  console.log(`   Socket.IO:      ws://localhost:${PORT}\n`);
-
-  // Test connections on startup
-  await testConnection();
-  await testRedisConnection();
-
-
-});
-
+// Mark unready first, stop accepting connections and let pending writes commit.
+httpServer.listen(PORT, () => log.info({ port: PORT }, 'API ready'));
+async function stop() {
+  if (draining) return;
+  draining = true;
+  setTimeout(() => process.exit(1), 25000).unref();
+  await new Promise((resolve) => io.close(resolve));
+  await Promise.all(allQueues.map((q) => q.close()));
+  await Promise.all([
+    pool.end(),
+    replica?.end(),
+    redis.quit(),
+    pub.quit(),
+    sub.quit(),
+    provider.shutdown(),
+  ]);
+  log.info('API drained');
+}
+process.once('SIGTERM', stop);
+process.once('SIGINT', stop);
 export default app;

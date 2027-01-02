@@ -44,15 +44,18 @@ export const handleValidationErrors = (req, res, next) => {
  */
 export const lockSeatsValidation = [
   body('show_id')
-    .notEmpty().withMessage('Show ID is required')
-    .isInt({ min: 1 }).withMessage('Show ID must be a positive integer'),
+    .notEmpty()
+    .withMessage('Show ID is required')
+    .isInt({ min: 1 })
+    .withMessage('Show ID must be a positive integer'),
 
   body('show_seat_ids')
-    .notEmpty().withMessage('Seat IDs are required')
-    .isArray({ min: 1, max: 10 }).withMessage('Must select 1-10 seats'),
+    .notEmpty()
+    .withMessage('Seat IDs are required')
+    .isArray({ min: 1, max: 10 })
+    .withMessage('Must select 1-10 seats'),
 
-  body('show_seat_ids.*')
-    .isInt({ min: 1 }).withMessage('Each seat ID must be a positive integer'),
+  body('show_seat_ids.*').isInt({ min: 1 }).withMessage('Each seat ID must be a positive integer'),
 ];
 
 // ─── Confirm Booking ───
@@ -61,23 +64,28 @@ export const lockSeatsValidation = [
  * POST /api/bookings/confirm
  *
  * Body:
- *   { booking_id: "uuid", payment_method: "credit_card", idempotency_key: "unique-key" }
+ *   { booking_id: "uuid", payment_method: "demo", idempotency_key: "unique-key" }
  */
 export const confirmBookingValidation = [
   body('booking_id')
-    .notEmpty().withMessage('Booking ID is required')
-    .isUUID().withMessage('Booking ID must be a valid UUID'),
+    .notEmpty()
+    .withMessage('Booking ID is required')
+    .isUUID()
+    .withMessage('Booking ID must be a valid UUID'),
 
   body('payment_method')
     .trim()
-    .notEmpty().withMessage('Payment method is required')
-    .isIn(['demo', 'credit_card', 'debit_card', 'upi', 'net_banking', 'wallet'])
-    .withMessage('Payment method must be one of: demo, credit_card, debit_card, upi, net_banking, wallet'),
+    .notEmpty()
+    .withMessage('Payment method is required')
+    .isIn(['demo'])
+    .withMessage('Use demo payment only'),
 
   body('idempotency_key')
     .trim()
-    .notEmpty().withMessage('Idempotency key is required (prevents double-charge)')
-    .isLength({ min: 8, max: 255 }).withMessage('Idempotency key must be 8-255 characters'),
+    .notEmpty()
+    .withMessage('Idempotency key is required (prevents double-charge)')
+    .isLength({ min: 8, max: 128 })
+    .withMessage('Idempotency key must be 8-128 characters'),
 ];
 
 // ─── Cancel Booking ───
@@ -88,8 +96,7 @@ export const confirmBookingValidation = [
  * Param: UUID booking ID
  */
 export const cancelBookingValidation = [
-  param('id')
-    .isUUID().withMessage('Booking ID must be a valid UUID'),
+  param('id').isUUID().withMessage('Booking ID must be a valid UUID'),
 ];
 
 // ─── Get Booking by ID ───
@@ -100,6 +107,5 @@ export const cancelBookingValidation = [
  * Param: UUID booking ID
  */
 export const getBookingValidation = [
-  param('id')
-    .isUUID().withMessage('Booking ID must be a valid UUID'),
+  param('id').isUUID().withMessage('Booking ID must be a valid UUID'),
 ];

@@ -28,6 +28,7 @@
  *   });
  */
 
+import { sockets } from '../config/observability.js';
 let ioInstance = null;
 
 /**
@@ -39,6 +40,7 @@ export const initSocket = (io) => {
   ioInstance = io;
 
   io.on('connection', (socket) => {
+    sockets.inc();
     console.log(`🔌 [Socket.IO] Client connected: ${socket.id}`);
 
     // ── Client joins a show's seat map room ──
@@ -68,6 +70,7 @@ export const initSocket = (io) => {
 
     // ── Handle disconnection ──
     socket.on('disconnect', (reason) => {
+      sockets.dec();
       console.log(`🔌 [Socket.IO] Client disconnected: ${socket.id} (reason: ${reason})`);
     });
 
@@ -102,7 +105,7 @@ export const emitSeatUpdate = (showId, seatId, status, lockedByUserId = null) =>
   const room = `show:${showId}`;
   const payload = {
     seatId,
-    status,          // 'locked' | 'booked' | 'available'
+    status, // 'locked' | 'booked' | 'available'
     showId,
 
     updatedAt: new Date().toISOString(),

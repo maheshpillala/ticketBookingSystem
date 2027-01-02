@@ -36,7 +36,9 @@ const seatLabel = (row, s) => row + s.seat_number;
 const savedKey = 'showtime-watchlist';
 
 function Poster({ movie }) {
-  return <div className="poster" style={{ '--pos': poster(movie) * 25 + '%' }} aria-hidden="true" />;
+  return (
+    <div className="poster" style={{ '--pos': poster(movie) * 25 + '%' }} aria-hidden="true" />
+  );
 }
 function Modal({ children, close, label }) {
   const ref = useRef();
@@ -98,11 +100,17 @@ function Auth({ mode, setMode, submit, busy }) {
           required
         />
       </label>
-      {signup && <small>Use at least 8 characters, including uppercase, lowercase and a number.</small>}
+      {signup && (
+        <small>Use at least 8 characters, including uppercase, lowercase and a number.</small>
+      )}
       <button className="primary full" disabled={busy}>
         {signup ? 'Create account' : 'Sign in'}
       </button>
-      <button type="button" className="link full" onClick={() => setMode(signup ? 'login' : 'register')}>
+      <button
+        type="button"
+        className="link full"
+        onClick={() => setMode(signup ? 'login' : 'register')}
+      >
         {signup ? 'Already registered? Sign in' : 'New here? Create an account'}
       </button>
     </form>
@@ -229,7 +237,8 @@ function SeatPicker({ show, back, hold, busy, transport, notify }) {
     };
   }, [show, transport]);
   function toggle(s, label) {
-    if (selected.some((x) => x.label === label)) setSelected(selected.filter((x) => x.label !== label));
+    if (selected.some((x) => x.label === label))
+      setSelected(selected.filter((x) => x.label !== label));
     else if (selected.length < 10) setSelected([...selected, { ...s, label }]);
     else notify('You can select up to 10 seats.');
   }
@@ -401,6 +410,7 @@ function App() {
   const [busy, setBusy] = useState(false),
     [message, notify] = useState(''),
     [fatal, setFatal] = useState('');
+  const [nextCursor, setNextCursor] = useState(null);
   const [cancelId, setCancelId] = useState();
   useEffect(() => {
     if (message.includes('watchlist')) notify('');
@@ -455,8 +465,19 @@ function App() {
     setModal('');
   }
   async function list() {
-    setHistory(session() ? (await api('bookings/my-bookings?limit=50')).bookings : []);
+    const data = session() ? await api('bookings/my-bookings?limit=10') : { bookings: [] };
+    setHistory(data.bookings);
+    setNextCursor(data.pagination?.nextCursor);
     go('history');
+  }
+  // Ask the backend for its opaque continuation token. New bookings inserted
+  // at the top do not shift the next page of an existing history.
+  async function older() {
+    const data = await api(
+      'bookings/my-bookings?limit=10&cursor=' + encodeURIComponent(nextCursor),
+    );
+    setHistory((items) => [...items, ...data.bookings]);
+    setNextCursor(data.pagination?.nextCursor);
   }
   async function hold(seats) {
     if (!session()) login(await guest());
@@ -499,7 +520,9 @@ function App() {
     (m) =>
       (page !== 'watch' || watch.includes(m.title)) &&
       (language === 'All languages' || m.language === language) &&
-      (m.title + ' ' + m.genre + ' ' + m.language).toLowerCase().includes(query.toLowerCase().trim()),
+      (m.title + ' ' + m.genre + ' ' + m.language)
+        .toLowerCase()
+        .includes(query.toLowerCase().trim()),
   );
   const close = () => {
     if (!busy) {
@@ -516,7 +539,10 @@ function App() {
             <img src="/ticket.svg" alt="" />
             showtime
           </button>
-          <button className={'navItem ' + (page === 'home' ? 'active' : '')} onClick={() => go('home')}>
+          <button
+            className={'navItem ' + (page === 'home' ? 'active' : '')}
+            onClick={() => go('home')}
+          >
             Movies
           </button>
           <button
@@ -739,20 +765,26 @@ function App() {
                       Resume checkout
                     </button>
                   )}
-                  {['confirmed', 'pending'].includes(state) && Date.parse(t.show_time) > Date.now() && (
-                    <button
-                      className="link"
-                      onClick={() => {
-                        setCancelId(t.id);
-                        setModal('cancel');
-                      }}
-                    >
-                      {state === 'pending' ? 'Release seats' : 'Cancel booking'}
-                    </button>
-                  )}
+                  {['confirmed', 'pending'].includes(state) &&
+                    Date.parse(t.show_time) > Date.now() && (
+                      <button
+                        className="link"
+                        onClick={() => {
+                          setCancelId(t.id);
+                          setModal('cancel');
+                        }}
+                      >
+                        {state === 'pending' ? 'Release seats' : 'Cancel booking'}
+                      </button>
+                    )}
                 </section>
               );
             })}
+            {nextCursor && (
+              <button className="primary" disabled={busy} onClick={() => run(older)}>
+                Load older tickets
+              </button>
+            )}
           </section>
         )}
       </main>
@@ -774,7 +806,8 @@ function App() {
             <>
               <h2>{user.name}</h2>
               <p>
-                Signing out ends your session. Guest tickets can only be accessed during this session.
+                Signing out ends your session. Guest tickets can only be accessed during this
+                session.
               </p>
               <button
                 className="link"

@@ -5,7 +5,9 @@ import { cacheDel, invalidatePattern, CACHE_KEYS } from '../utils/cache.js';
 
 // ─── Section 6 imports ───
 import { emitSeatUpdate } from './socketService.js';
-import { addConfirmationJob, addCancellationJob } from '../queues/bookingQueue.js';
+import { enqueueAfterCommit } from './outbox.js';
+import { capture, reconcile } from './gateway.js';
+import { events, traceId, span } from '../config/observability.js';
 
 // ─── Constants ───
 
@@ -23,11 +25,15 @@ const seatLockKey = (showId, seatId) => `seat_lock:${showId}:${seatId}`;
 import { randomUUID } from 'node:crypto';
 import { nextStatus, validateSelection } from '../domain/cinema.js';
 
-async function transaction(work) {
+async function transaction(work, actor) {
   const db = await getClient();
   try {
     await db.query('BEGIN');
-    const result = await work(db);
+    await db.query(
+      "SELECT set_config('showtime.actor',$1,true),set_config('showtime.trace',$2,true)",
+      [actor || 'worker', traceId() || ''],
+    );
+    const result = await span('booking.transaction', () => work(db));
     await db.query('COMMIT');
     return result;
   } catch (error) {
@@ -103,7 +109,9 @@ export async function lockSeats(userId, showId, ids) {
         seat.price = Number(show['price_' + seat.seat_type]);
         total += seat.price;
       }
-      const expires = new Date(Math.min(Date.now() + BOOKING_EXPIRY_MINUTES * 60000, +show.show_time));
+      const expires = new Date(
+        Math.min(Date.now() + BOOKING_EXPIRY_MINUTES * 60000, +show.show_time),
+      );
       const {
         rows: [booking],
       } = await db.query(
@@ -112,18 +120,19 @@ export async function lockSeats(userId, showId, ids) {
         [bookingId, userId, showId, total, expires],
       );
       for (const seat of seats) {
-        await db.query('INSERT INTO booking_seats (booking_id,show_seat_id,price) VALUES ($1,$2,$3)', [
-          bookingId,
-          seat.show_seat_id,
-          seat.price,
-        ]);
+        await db.query(
+          'INSERT INTO booking_seats (booking_id,show_seat_id,price) VALUES ($1,$2,$3)',
+          [bookingId, seat.show_seat_id, seat.price],
+        );
       }
       return { booking, show, locked_seats: seats, expires_at: expires };
-    });
+    }, userId);
   } catch (error) {
+    if (error.statusCode === 409) events.inc({ event: 'seat_conflict' });
     await unlock(keys, bookingId);
     throw error;
   }
+  events.inc({ event: 'held' });
   await publish(showId, result.locked_seats, 'locked');
   return result;
 }
@@ -146,7 +155,10 @@ async function transition(userId, id, action, method, key) {
     if (action === 'confirm' && b.status === 'confirmed') {
       const {
         rows: [payment],
-      } = await db.query('SELECT * FROM payments WHERE booking_id=$1 AND idempotency_key=$2', [id, key]);
+      } = await db.query('SELECT * FROM payments WHERE booking_id=$1 AND idempotency_key=$2', [
+        id,
+        key,
+      ]);
       if (payment)
         return {
           booking: { id, status: b.status, total_amount: b.total_amount },
@@ -156,6 +168,13 @@ async function transition(userId, id, action, method, key) {
         };
     }
     const status = nextStatus(b, action);
+    if (status === 'confirmed') {
+      const charge = await db.query(
+        "SELECT 1 FROM sandbox_charges WHERE booking_id=$1 AND state='captured' AND request_key=$2 AND amount=$3 FOR UPDATE",
+        [id, key, b.total_amount],
+      );
+      if (!charge.rowCount) throw new AppError('Sandbox payment unavailable.', 409);
+    }
     if (status === b.status) return null;
     const confirm = status === 'confirmed';
     const refund = status === 'cancelled' && b.status === 'confirmed';
@@ -191,7 +210,15 @@ async function transition(userId, id, action, method, key) {
       [confirm ? 'booked' : 'available', id, b.user_id, refund],
     );
     const count = await db.query('SELECT count(*) FROM booking_seats WHERE booking_id=$1', [id]);
-    if (seats.length !== Number(count.rows[0].count)) throw new AppError('Seat hold has changed.', 409);
+    if (seats.length !== Number(count.rows[0].count))
+      throw new AppError('Seat hold has changed.', 409);
+    if (status === 'confirmed' || status === 'cancelled')
+      await enqueueAfterCommit(db, id, confirm ? 'send-confirmation' : 'send-cancellation');
+    if (!confirm)
+      await db.query(
+        "UPDATE sandbox_charges SET state='refund_pending',updated_at=now() WHERE booking_id=$1 AND state='captured'",
+        [id],
+      );
     return {
       booking: { ...booking, previous_status: b.status, new_status: status },
       payment: confirm ? payment : undefined,
@@ -204,7 +231,7 @@ async function transition(userId, id, action, method, key) {
           ? 'Booking cancelled and demo payment refunded.'
           : 'Hold released.',
     };
-  });
+  }, userId);
   if (!result || result.idempotent) return result;
   const { seats, b, ...response } = result;
   await unlock(
@@ -216,22 +243,22 @@ async function transition(userId, id, action, method, key) {
     if (action !== 'expire') throw new AppError('Your hold expired. Choose seats again.', 409);
     return response;
   }
-  const enqueue = action === 'confirm' ? addConfirmationJob : addCancellationJob;
-  enqueue({
-    bookingId: id,
-    userEmail: b.email,
-    userName: b.name,
-    movieTitle: b.movie_title,
-    showTime: b.show_time,
-    venueName: b.venue_name,
-    totalAmount: b.total_amount,
-    refundAmount: Number(response.refund?.amount || 0),
-    seats: seats.map((s) => s.row_label + s.seat_number),
-  }).catch((err) => console.error('Notification failed', err.message));
+  events.inc({ event: response.booking.status });
   return response;
 }
 
-export const confirmBooking = (user, id, method, key) => transition(user, id, 'confirm', method, key);
+// The provider call happens outside the row lock. If the hold expires or is
+// cancelled meanwhile, reconciliation compensates the already captured amount.
+export async function confirmBooking(user, id, method, key) {
+  if (method !== 'demo') throw new AppError('Only the sandbox method is supported.', 400);
+  await capture(user, id, key);
+  try {
+    return await transition(user, id, 'confirm', method, key);
+  } catch (err) {
+    await reconcile().catch(() => {});
+    throw err;
+  }
+}
 export const cancelBooking = (user, id) => transition(user, id, 'cancel');
 export async function expirePendingBookings() {
   const { rows } = await query(
@@ -243,68 +270,58 @@ export async function expirePendingBookings() {
 }
 export const expireStaleLocks = expirePendingBookings;
 
-export const getUserBookings = async (userId, { page = 1, limit = 10 } = {}) => {
-  const offset = (page - 1) * limit;
-
-  // Count total bookings for pagination
-  const countResult = await query('SELECT COUNT(*) FROM bookings WHERE user_id = $1', [userId]);
-  const totalCount = parseInt(countResult.rows[0].count);
-
-  // Fetch bookings with show + movie details
-  const bookingsResult = await query(
-    `SELECT b.id, b.show_id, b.total_amount, b.status, b.payment_id, b.booked_at, b.expires_at,
-            sh.show_time,
-            m.title AS movie_title, m.poster_url, m.duration_minutes,
-            sc.name AS screen_name,
-            v.name AS venue_name,
-            c.name AS city_name
-     FROM bookings b
-     JOIN shows sh ON sh.id = b.show_id
-     JOIN movies m ON m.id = sh.movie_id
-     JOIN screens sc ON sc.id = sh.screen_id
-     JOIN venues v ON v.id = sc.venue_id
-     JOIN cities c ON c.id = v.city_id
-     WHERE b.user_id = $1
-     ORDER BY b.booked_at DESC
-     LIMIT $2 OFFSET $3`,
-    [userId, limit, offset],
-  );
-
-  // For each booking, fetch its seats
-  const bookings = [];
-  for (const booking of bookingsResult.rows) {
-    const seatsResult = await query(
-      `SELECT bs.price,
-              s.row_label, s.seat_number, s.seat_type
-       FROM booking_seats bs
-       JOIN show_seats ss ON ss.id = bs.show_seat_id
-       JOIN seats s ON s.id = ss.seat_id
-       WHERE bs.booking_id = $1
-       ORDER BY s.row_label, s.seat_number`,
-      [booking.id],
-    );
-
-    bookings.push({
-      ...booking,
-      seats: seatsResult.rows.map((seat) => ({
-        label: `${seat.row_label}${seat.seat_number}`,
-        type: seat.seat_type,
-        price: seat.price,
-      })),
-      seat_count: seatsResult.rows.length,
-    });
+// Preserve PostgreSQL microseconds in the opaque cursor. JavaScript Date
+// loses precision and could skip two bookings within the same millisecond.
+export async function getUserBookings(userId, { cursor, limit = 10, page = 1 } = {}) {
+  let stamp = null,
+    id = null;
+  if (cursor !== undefined) {
+    try {
+      if (typeof cursor !== 'string' || cursor.length > 180) throw Error();
+      [stamp, id] = JSON.parse(Buffer.from(cursor, 'base64url').toString());
+      if (
+        typeof stamp !== 'string' ||
+        !/^[0-9T:.+Z -]{19,40}$/.test(stamp) ||
+        !Number.isFinite(Date.parse(stamp)) ||
+        typeof id !== 'string' ||
+        !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+      )
+        throw Error();
+    } catch {
+      throw new AppError('Invalid booking cursor.', 400);
+    }
   }
-
+  // First bound the page, then aggregate its seats. One round trip for the
+  // entire page, including the extra row used to determine hasNextPage.
+  const { rows } = await query(
+    `WITH page AS (
+ SELECT * FROM bookings WHERE user_id=$1
+ AND ($2::timestamptz IS NULL OR (booked_at,id)<($2,$3::uuid))
+ ORDER BY booked_at DESC,id DESC LIMIT $4 OFFSET $5)
+ SELECT b.id,b.show_id,b.total_amount,b.status,b.payment_id,b.booked_at,b.booked_at::text AS stamp,b.expires_at,
+ sh.show_time,m.title movie_title,m.poster_url,m.duration_minutes,sc.name screen_name,v.name venue_name,c.name city_name,
+ items.seats FROM page b JOIN shows sh ON sh.id=b.show_id JOIN movies m ON m.id=sh.movie_id
+ JOIN screens sc ON sc.id=sh.screen_id JOIN venues v ON v.id=sc.venue_id JOIN cities c ON c.id=v.city_id
+ CROSS JOIN LATERAL (SELECT COALESCE(jsonb_agg(jsonb_build_object('label',s.row_label||s.seat_number,
+ 'type',s.seat_type,'price',bs.price) ORDER BY s.row_label,s.seat_number),'[]') seats
+ FROM booking_seats bs JOIN show_seats ss ON ss.id=bs.show_seat_id JOIN seats s ON s.id=ss.seat_id WHERE bs.booking_id=b.id) items
+ ORDER BY b.booked_at DESC,b.id DESC`,
+    [userId, stamp, id, limit + 1, cursor ? 0 : (page - 1) * limit],
+  );
+  const more = rows.length > limit;
+  if (more) rows.pop();
+  const last = rows.at(-1);
   return {
-    bookings,
+    bookings: rows.map(({ stamp, ...b }) => ({ ...b, seat_count: b.seats.length })),
     pagination: {
-      page,
       limit,
-      total: totalCount,
-      total_pages: Math.ceil(totalCount / limit),
+      hasNextPage: more,
+      nextCursor: more
+        ? Buffer.from(JSON.stringify([last.stamp, last.id])).toString('base64url')
+        : null,
     },
   };
-};
+}
 
 // ─── 4.5  Get Booking Details ───
 

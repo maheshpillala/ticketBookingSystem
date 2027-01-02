@@ -1,13 +1,13 @@
 /**
  * Movie Service — Business Logic Layer (Updated: Section 5 — Caching)
- * 
+ *
  * Contains all movie-related business logic:
  * - List movies with pagination, filtering, search, sorting
  * - Get movie details by ID
  * - Create a new movie (admin)
  * - Update a movie (admin)
  * - Soft-delete a movie (admin) — sets is_active = false
- * 
+ *
  * ┌─────────────────────────────────────────────────────────────────┐
  * │  Section 5 Changes — Redis Caching                             │
  * │                                                                 │
@@ -22,7 +22,7 @@
  * │    → This is "invalidate on write" — the simplest strategy     │
  * │      that guarantees consistency.                               │
  * └─────────────────────────────────────────────────────────────────┘
- * 
+ *
  * Pagination Strategy:
  * ┌─────────────────────────────────────────────────────────────┐
  * │  Offset-based (default):                                    │
@@ -34,33 +34,34 @@
  * │  Better for large datasets — no OFFSET skip overhead.       │
  * │  We'd implement this in Section 5 (caching/optimization).  │
  * └─────────────────────────────────────────────────────────────┘
- * 
+ *
  * Filtering: genre, language, is_active — done with parameterized WHERE clauses.
  * Search: PostgreSQL ILIKE for case-insensitive title search.
  * Sorting: Whitelist of allowed columns to prevent SQL injection.
  */
 
-import { query } from '../config/db.js';
+import { query, auditedWrite } from '../config/db.js';
 import AppError from '../utils/AppError.js';
-import {
-  cacheAside,
-  cacheDel,
-  invalidatePattern,
-  CACHE_KEYS,
-  CACHE_TTL,
-} from '../utils/cache.js';
+import { cacheAside, cacheDel, invalidatePattern, CACHE_KEYS, CACHE_TTL } from '../utils/cache.js';
 
 // Whitelist of columns allowed for sorting — prevents SQL injection via ORDER BY
-const ALLOWED_SORT_FIELDS = ['title', 'release_date', 'duration_minutes', 'genre', 'language', 'created_at'];
+const ALLOWED_SORT_FIELDS = [
+  'title',
+  'release_date',
+  'duration_minutes',
+  'genre',
+  'language',
+  'created_at',
+];
 const ALLOWED_SORT_ORDERS = ['asc', 'desc'];
 
 /**
  * List movies with pagination, filtering, search, and sorting
- * 
+ *
  * 🔵 CACHED (Section 5): Cache key includes all query params
  * TTL: 5 minutes — movie lists don't change frequently
  * Invalidated: on movie create/update/delete
- * 
+ *
  * @param {object} options - Query parameters
  * @param {number} options.page - Page number (1-indexed)
  * @param {number} options.limit - Items per page (max 50)
@@ -71,7 +72,15 @@ const ALLOWED_SORT_ORDERS = ['asc', 'desc'];
  * @param {string} options.order - Sort direction (asc/desc)
  * @returns {object} { movies, pagination }
  */
-export const listMovies = async ({ page = 1, limit = 10, genre, language, search, sort = 'release_date', order = 'desc' }) => {
+export const listMovies = async ({
+  page = 1,
+  limit = 10,
+  genre,
+  language,
+  search,
+  sort = 'release_date',
+  order = 'desc',
+}) => {
   // Sanitize pagination params
   page = Math.max(1, parseInt(page) || 1);
   limit = Math.min(50, Math.max(1, parseInt(limit) || 10));
@@ -111,10 +120,7 @@ export const listMovies = async ({ page = 1, limit = 10, genre, language, search
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     // Count total matching rows (for pagination metadata)
-    const countResult = await query(
-      `SELECT COUNT(*) FROM movies ${whereClause}`,
-      params
-    );
+    const countResult = await query(`SELECT COUNT(*) FROM movies ${whereClause}`, params);
     const total = parseInt(countResult.rows[0].count);
 
     // Fetch paginated results
@@ -126,7 +132,7 @@ export const listMovies = async ({ page = 1, limit = 10, genre, language, search
        ${whereClause}
        ORDER BY ${sort} ${order}
        LIMIT $${paramIndex++} OFFSET $${paramIndex++}`,
-      [...params, limit, offset]
+      [...params, limit, offset],
     );
 
     return {
@@ -145,11 +151,11 @@ export const listMovies = async ({ page = 1, limit = 10, genre, language, search
 
 /**
  * Get a single movie by ID
- * 
+ *
  * 🔵 CACHED (Section 5): Cache key = `movie:{id}`
  * TTL: 10 minutes — individual movie details rarely change
  * Invalidated: on movie update/delete
- * 
+ *
  * @param {number} id - Movie ID
  * @returns {object} Movie record
  * @throws {AppError} 404 if movie not found
@@ -163,7 +169,7 @@ export const getMovieById = async (id) => {
               poster_url, release_date, is_active, created_at, updated_at
        FROM movies
        WHERE id = $1`,
-      [id]
+      [id],
     );
 
     if (result.rows.length === 0) {
@@ -176,21 +182,39 @@ export const getMovieById = async (id) => {
 
 /**
  * Create a new movie (admin only)
- * 
+ *
  * 🗑️ INVALIDATES (Section 5): All movie list caches (`movies:list:*`)
  * Reason: A new movie affects all list queries (different pages, filters, etc.)
  * We don't invalidate individual movie caches since this is a new movie.
- * 
+ *
  * @param {object} movieData - Movie fields
  * @returns {object} Created movie record
  */
-export const createMovie = async ({ title, description, duration_minutes, genre, language, rating, poster_url, release_date }) => {
-  const result = await query(
+export const createMovie = async ({
+  title,
+  description,
+  duration_minutes,
+  genre,
+  language,
+  rating,
+  poster_url,
+  release_date,
+}) => {
+  const result = await auditedWrite(
     `INSERT INTO movies (title, description, duration_minutes, genre, language, rating, poster_url, release_date)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
      RETURNING id, title, description, duration_minutes, genre, language, rating,
                poster_url, release_date, is_active, created_at, updated_at`,
-    [title, description, duration_minutes, genre, language, rating, poster_url || null, release_date || null]
+    [
+      title,
+      description,
+      duration_minutes,
+      genre,
+      language,
+      rating,
+      poster_url || null,
+      release_date || null,
+    ],
   );
 
   // ─── Invalidate movie list caches ───
@@ -201,22 +225,32 @@ export const createMovie = async ({ title, description, duration_minutes, genre,
 
 /**
  * Update a movie (admin only)
- * 
+ *
  * Dynamic UPDATE — only updates fields that are provided.
  * This prevents accidentally nulling out fields the client didn't send.
- * 
+ *
  * 🗑️ INVALIDATES (Section 5):
  *   - `movie:{id}` (the specific movie's detail cache)
  *   - `movies:list:*` (all list caches — title/genre change affects filtering)
  *   - `shows:{movieId}:*` (show lists that include movie title)
- * 
+ *
  * @param {number} id - Movie ID
  * @param {object} updates - Fields to update
  * @returns {object} Updated movie record
  * @throws {AppError} 404 if movie not found
  */
 export const updateMovie = async (id, updates) => {
-  const allowedFields = ['title', 'description', 'duration_minutes', 'genre', 'language', 'rating', 'poster_url', 'release_date', 'is_active'];
+  const allowedFields = [
+    'title',
+    'description',
+    'duration_minutes',
+    'genre',
+    'language',
+    'rating',
+    'poster_url',
+    'release_date',
+    'is_active',
+  ];
   const fields = [];
   const values = [];
   let paramIndex = 1;
@@ -236,11 +270,11 @@ export const updateMovie = async (id, updates) => {
   fields.push(`updated_at = NOW()`);
   values.push(id);
 
-  const result = await query(
+  const result = await auditedWrite(
     `UPDATE movies SET ${fields.join(', ')} WHERE id = $${paramIndex}
      RETURNING id, title, description, duration_minutes, genre, language, rating,
                poster_url, release_date, is_active, created_at, updated_at`,
-    values
+    values,
   );
 
   if (result.rows.length === 0) {
@@ -248,33 +282,33 @@ export const updateMovie = async (id, updates) => {
   }
 
   // ─── Invalidate caches ───
-  await cacheDel(CACHE_KEYS.movieDetail(id));   // This specific movie
-  await invalidatePattern('movies:list:*');      // All movie lists
-  await invalidatePattern(`shows:${id}:*`);      // Shows that reference this movie
+  await cacheDel(CACHE_KEYS.movieDetail(id)); // This specific movie
+  await invalidatePattern('movies:list:*'); // All movie lists
+  await invalidatePattern(`shows:${id}:*`); // Shows that reference this movie
 
   return result.rows[0];
 };
 
 /**
  * Soft-delete a movie (admin only)
- * 
+ *
  * Sets is_active = false instead of actually deleting the row.
  * This preserves referential integrity (shows reference movies)
  * and allows recovery.
- * 
+ *
  * 🗑️ INVALIDATES (Section 5):
  *   - `movie:{id}` (detail cache for this movie)
  *   - `movies:list:*` (all list caches — movie disappears from active lists)
- * 
+ *
  * @param {number} id - Movie ID
  * @returns {object} Deactivated movie record
  * @throws {AppError} 404 if movie not found
  */
 export const deleteMovie = async (id) => {
-  const result = await query(
+  const result = await auditedWrite(
     `UPDATE movies SET is_active = false, updated_at = NOW() WHERE id = $1
      RETURNING id, title, is_active, updated_at`,
-    [id]
+    [id],
   );
 
   if (result.rows.length === 0) {
