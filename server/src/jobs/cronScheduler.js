@@ -2,7 +2,7 @@
  * Cron Scheduler — Section 6
  *
  * Centralizes all recurring cron job registrations.
- * Called ONCE on server startup from app.js.
+ * Called ONCE on worker startup.
  *
  * Why separate file?
  *   - Single source of truth for all scheduled jobs

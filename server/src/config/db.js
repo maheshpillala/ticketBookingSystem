@@ -21,7 +21,7 @@ pool.on('connect', () => {
 
 pool.on('error', (err) => {
   console.error('❌ Unexpected error on idle PostgreSQL client:', err.message);
-  process.exit(-1);
+  // pg discards this idle connection and reconnects on demand.
 });
 
 /**

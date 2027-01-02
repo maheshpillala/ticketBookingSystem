@@ -43,7 +43,7 @@ const generateDailyReport = async () => {
       COALESCE(SUM(total_amount), 0) AS total_revenue
     FROM bookings
     WHERE status = 'confirmed'
-      AND created_at >= NOW() - INTERVAL '24 hours'
+      AND booked_at >= NOW() - INTERVAL '24 hours'
   `);
   const summary = summaryResult.rows[0];
 
@@ -54,7 +54,7 @@ const generateDailyReport = async () => {
     JOIN shows s ON s.id = b.show_id
     JOIN movies m ON m.id = s.movie_id
     WHERE b.status = 'confirmed'
-      AND b.created_at >= NOW() - INTERVAL '24 hours'
+      AND b.booked_at >= NOW() - INTERVAL '24 hours'
     GROUP BY m.title
     ORDER BY booking_count DESC
     LIMIT 5
@@ -68,7 +68,7 @@ const generateDailyReport = async () => {
     JOIN screens sc ON sc.id = s.screen_id
     JOIN venues v ON v.id = sc.venue_id
     WHERE b.status = 'confirmed'
-      AND b.created_at >= NOW() - INTERVAL '24 hours'
+      AND b.booked_at >= NOW() - INTERVAL '24 hours'
     GROUP BY v.name
     ORDER BY booking_count DESC
     LIMIT 3

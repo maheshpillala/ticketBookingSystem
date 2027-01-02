@@ -29,14 +29,6 @@ export const reportQueue = new Queue('report-queue', {
  * Idempotent — safe to call multiple times (stable jobId prevents duplicates).
  */
 export const scheduleDailyReport = async () => {
-  await reportQueue.add(
-    'daily-report',
-    { reason: 'scheduled-daily-report' },
-    {
-      repeat: { pattern: '0 2 * * *' }, // Every day at 2:00 AM
-      jobId: 'cron-daily-report',
-    }
-  );
-
-  console.log('📊 [ReportQueue] Daily report scheduled → every day at 02:00 AM');
+  await reportQueue.upsertJobScheduler('cron-daily-report', {pattern: '0 2 * * *'},
+    {name: 'daily-report', data: {reason:'scheduled'}});
 };

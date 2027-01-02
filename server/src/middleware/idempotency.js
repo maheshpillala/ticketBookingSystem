@@ -65,7 +65,7 @@ export async function idempotencyMiddleware(req, res, next) {
     });
   }
 
-  const redisKey = `${IDEMPOTENCY_PREFIX}${idempotencyKey}`;
+  const redisKey = `${IDEMPOTENCY_PREFIX}${req.user.id}:${req.path}:${idempotencyKey}`;
 
   try {
     // Check if we've already processed this key

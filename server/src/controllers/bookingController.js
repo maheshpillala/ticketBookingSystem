@@ -109,8 +109,8 @@ export const cancelBookingHandler = async (req, res, next) => {
  */
 export const getMyBookingsHandler = async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.max(1, Math.min(50, parseInt(req.query.limit) || 10));
 
     const result = await getUserBookings(req.user.id, { page, limit });
 

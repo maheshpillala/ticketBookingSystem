@@ -35,6 +35,10 @@ redis.on('close', () => {
  * BullMQ needs its own connection, not a shared one
  */
 export const redisConnection = {
+  username: decodeURIComponent(new URL(redisUrl).username) || undefined,
+  password: decodeURIComponent(new URL(redisUrl).password) || undefined,
+  tls: redisUrl.startsWith('rediss:') ? {} : undefined,
+  db: Number(new URL(redisUrl).pathname.slice(1)) || 0,
   host: new URL(redisUrl).hostname || 'localhost',
   port: parseInt(new URL(redisUrl).port) || 6379,
   maxRetriesPerRequest: null, // Required by BullMQ

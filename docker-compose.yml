@@ -38,6 +38,7 @@ x-express-env: &express_env
   JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
   JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?Set JWT_REFRESH_SECRET}
   CORS_ORIGIN: http://localhost
+  JWT_EXPIRES_IN: 12h
   SEAT_LOCK_TTL_SECONDS: 300
   BOOKING_EXPIRY_MINUTES: 5
 
@@ -60,7 +61,7 @@ services:
       express-app-3:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/nginx-health"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/nginx-health"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -168,7 +169,7 @@ services:
       # Schema is auto-applied on first container start
       - ./server/src/config/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
     ports:
-      - "5432:5432"                  # Exposed for local GUI tools (TablePlus, DBeaver)
+      - "127.0.0.1:5432:5432"                  # Exposed for local GUI tools (TablePlus, DBeaver)
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U user -d ticketdb"]
       interval: 10s
@@ -182,11 +183,11 @@ services:
   redis:
     image: redis:7-alpine
     container_name: ticket-redis
-    command: redis-server --maxmemory 100mb --maxmemory-policy allkeys-lru
+    command: redis-server --maxmemory 100mb --maxmemory-policy noeviction
     volumes:
       - redisdata:/data
     ports:
-      - "6379:6379"                  # Exposed for local GUI tools (RedisInsight)
+      - "127.0.0.1:6379:6379"                  # Exposed for local GUI tools (RedisInsight)
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s

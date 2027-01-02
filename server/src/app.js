@@ -17,6 +17,9 @@ import { globalLimiter, bookingLimiter } from './middleware/rateLimiter.js';
 // ─── Section 7 imports ───
 import { sanitizeBody }          from './middleware/sanitize.js';
 import { idempotencyMiddleware } from './middleware/idempotency.js';
+import { verifyToken, authorize } from './middleware/auth.js';
+import redis from './config/redis.js';
+import { createAdapter } from '@socket.io/redis-adapter';
 import { paymentBreaker, getCircuitBreakerStats } from './services/circuitBreaker.js';
 
 // ─── Section 3 imports ───
@@ -35,11 +38,7 @@ import { getCacheStats } from './utils/cache.js';
 // ─── Section 6 imports ───
 import { initSocket } from './services/socketService.js';
 import adminJobsRoutes from './routes/adminJobsRoutes.js';
-import { scheduleAll } from './jobs/cronScheduler.js';
-// Workers run in-process during development (share Redis connection)
-import './jobs/bookingWorker.js';
-import './jobs/cleanupWorker.js';
-import './jobs/reportWorker.js';
+
 
 dotenv.config();
 
@@ -64,6 +63,7 @@ const io = new SocketIOServer(httpServer, {
     credentials: true,
   },
 });
+io.adapter(createAdapter(redis.duplicate(), redis.duplicate()));
 initSocket(io); // Register connection/join-show/leave-show handlers
 
 // ─── Middleware Stack ───
@@ -163,12 +163,10 @@ app.use('/api/venues', venueRoutes);             // GET/POST /api/venues, GET/PO
 app.use('/api/shows', showRoutes);               // GET /api/shows/:id/seats, POST /api/shows
 
 // ── Booking routes (Section 4 + Section 7) ──
-// bookingLimiter: 5 req/min (Section 7 two-layer rate limiting)
-// idempotencyMiddleware: prevents duplicate payment charges (Section 7)
-app.use('/api/bookings', bookingLimiter, idempotencyMiddleware, bookingRoutes);
+app.use('/api/bookings', bookingLimiter, bookingRoutes);
 
 // ── Cache stats (Section 5) ──
-app.get('/api/cache/stats', async (req, res) => {
+app.get('/api/cache/stats', verifyToken, authorize('admin'), async (req, res) => {
   const stats = await getCacheStats();
   res.json({
     status: 'success',
@@ -182,7 +180,7 @@ app.use('/api/admin/jobs', adminJobsRoutes);    // GET stats/failed | POST :queu
 
 // ── Section 7: Circuit Breaker Stats ──
 // Admin endpoint to view circuit breaker state (CLOSED/OPEN/HALF-OPEN)
-app.get('/api/circuit-breaker/stats', (req, res) => {
+app.get('/api/circuit-breaker/stats', verifyToken, authorize('admin'), (req, res) => {
   res.json({
     status: 'success',
     data: getCircuitBreakerStats(),
@@ -192,7 +190,7 @@ app.get('/api/circuit-breaker/stats', (req, res) => {
 // ── Section 7: Test Payment via Circuit Breaker ──
 // POST /api/payments — processes payment through the circuit breaker
 // In production this would be a full controller; here it demonstrates the pattern.
-app.post('/api/payments', idempotencyMiddleware, async (req, res, next) => {
+app.post('/api/payments', verifyToken, idempotencyMiddleware, async (req, res, next) => {
   try {
     const { booking_id, amount, method } = req.body;
     if (!booking_id || !amount) {
@@ -258,8 +256,7 @@ httpServer.listen(PORT, async () => {
   await testConnection();
   await testRedisConnection();
 
-  // Section 6: Register all cron jobs once at startup
-  await scheduleAll();
+
 });
 
 export default app;

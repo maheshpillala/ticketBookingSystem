@@ -28,7 +28,7 @@ export const handleValidationErrors = (req, res, next) => {
     const formattedErrors = errors.array().map((err) => ({
       field: err.path,
       message: err.msg,
-      value: err.value,
+      value: err.path === 'password' ? undefined : err.value,
     }));
 
     return sendError(res, 400, 'Validation failed', formattedErrors);

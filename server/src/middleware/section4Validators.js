@@ -71,8 +71,8 @@ export const confirmBookingValidation = [
   body('payment_method')
     .trim()
     .notEmpty().withMessage('Payment method is required')
-    .isIn(['credit_card', 'debit_card', 'upi', 'net_banking', 'wallet'])
-    .withMessage('Payment method must be one of: credit_card, debit_card, upi, net_banking, wallet'),
+    .isIn(['demo', 'credit_card', 'debit_card', 'upi', 'net_banking', 'wallet'])
+    .withMessage('Payment method must be one of: demo, credit_card, debit_card, upi, net_banking, wallet'),
 
   body('idempotency_key')
     .trim()

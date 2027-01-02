@@ -88,7 +88,7 @@ export const getShowsForMovie = async (movieId, { city_id, date } = {}) => {
     }
 
     // Build dynamic filters
-    const conditions = ['sh.movie_id = $1', 'sh.is_active = true'];
+    const conditions = ['sh.movie_id = $1', 'sh.is_active = true', 'sh.show_time > NOW()'];
     const params = [movieId];
     let paramIndex = 2;
 

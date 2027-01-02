@@ -28,13 +28,19 @@
 export const responseTimeLogger = (req, res, next) => {
   const start = process.hrtime.bigint();
 
-  // Hook into response finish event
+  const writeHead = res.writeHead;
+  res.writeHead = function (...args) {
+    if (!this.headersSent) {
+      const ms = Number(process.hrtime.bigint() - start) / 1e6;
+      this.setHeader('X-Response-Time', ms.toFixed(2) + 'ms');
+    }
+    return writeHead.apply(this, args);
+  };
   res.on('finish', () => {
     const end = process.hrtime.bigint();
     const durationMs = Number(end - start) / 1_000_000; // nanoseconds → milliseconds
 
-    // Set response time header
-    res.setHeader('X-Response-Time', `${durationMs.toFixed(2)}ms`);
+
 
     // Color-coded logging
     let icon;

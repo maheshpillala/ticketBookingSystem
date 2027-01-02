@@ -43,8 +43,9 @@ export const initSocket = (io) => {
 
     // ── Client joins a show's seat map room ──
     // Emitted by the frontend when user navigates to a show's booking page
-    socket.on('join-show', ({ showId }) => {
-      if (!showId) return;
+    socket.on('join-show', (payload) => {
+      const showId = Number(payload?.showId);
+      if (!Number.isSafeInteger(showId) || showId <= 0) return;
 
       const room = `show:${showId}`;
       socket.join(room);
@@ -56,8 +57,9 @@ export const initSocket = (io) => {
 
     // ── Client leaves a show's room ──
     // Emitted when user navigates away from the booking page
-    socket.on('leave-show', ({ showId }) => {
-      if (!showId) return;
+    socket.on('leave-show', (payload) => {
+      const showId = Number(payload?.showId);
+      if (!Number.isSafeInteger(showId) || showId <= 0) return;
 
       const room = `show:${showId}`;
       socket.leave(room);
@@ -102,7 +104,7 @@ export const emitSeatUpdate = (showId, seatId, status, lockedByUserId = null) =>
     seatId,
     status,          // 'locked' | 'booked' | 'available'
     showId,
-    lockedByUserId,  // Null for 'booked' and 'available'
+
     updatedAt: new Date().toISOString(),
   };
 

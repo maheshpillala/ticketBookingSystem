@@ -1,33 +1,3 @@
-/**
- * Booking Service — Business Logic Layer (Section 4 + Section 5 Cache Invalidation)
- *
- * Handles the core booking flow:
- *   1. Lock seats   — Redis SETNX (primary) + DB optimistic locking (fallback)
- *   2. Create booking — ACID transaction (pending state)
- *   3. Confirm booking — Payment simulation + idempotency keys
- *   4. Cancel booking — Release locks, update status
- *   5. Auto-expiry  — TTL on Redis keys + expires_at on bookings
- *
- * Concurrency Strategy (two layers):
- *   Layer 1: Redis distributed lock (SETNX with TTL)
- *     - Key:  seat_lock:{show_id}:{seat_id}
- *     - Value: {user_id}
- *     - TTL:  300s (5 minutes)
- *     - Fast, prevents most double-locks at the edge
- *
- *   Layer 2: PostgreSQL optimistic locking (version column)
- *     - UPDATE show_seats SET status='locked', version=version+1
- *       WHERE id=? AND version=? AND status='available'
- *     - If rowCount === 0, someone else locked it between our check and write
- *     - This is the safety net: even if Redis fails, the DB won't allow conflicts
- *
- * Booking State Machine:
- *   PENDING → CONFIRMED  (payment success)
- *   PENDING → FAILED     (payment failed or timeout)
- *   CONFIRMED → CANCELLED (user cancels)
- *   FAILED → (seats released back to available)
- */
-
 import { query, getClient } from '../config/db.js';
 import redis from '../config/redis.js';
 import AppError from '../utils/AppError.js';
@@ -50,646 +20,239 @@ const BOOKING_EXPIRY_MINUTES = parseInt(process.env.BOOKING_EXPIRY_MINUTES) || 5
  */
 const seatLockKey = (showId, seatId) => `seat_lock:${showId}:${seatId}`;
 
-// ─── 4.1  Lock Seats ───
+import { randomUUID } from 'node:crypto';
+import { nextStatus, validateSelection } from '../domain/cinema.js';
 
-/**
- * Lock selected seats for a user (Step 1 of booking flow)
- *
- * Flow:
- *   1. Validate show exists and is active
- *   2. Validate all seat IDs belong to this show
- *   3. Attempt Redis SETNX lock on each seat (atomic, fast)
- *   4. Attempt DB optimistic lock (version check, safety net)
- *   5. Create a pending booking with expires_at
- *   6. Return booking ID + locked seats for the payment step
- *
- * If ANY seat is already locked/booked → 409 Conflict (no partial locks)
- *
- * @param {string} userId - UUID of the authenticated user
- * @param {number} showId - Show ID
- * @param {number[]} showSeatIds - Array of show_seat IDs to lock
- * @returns {object} { booking, locked_seats, expires_at }
- * @throws {AppError} 404 if show not found
- * @throws {AppError} 400 if invalid seat IDs
- * @throws {AppError} 409 if any seat is already locked/booked
- */
-export const lockSeats = async (userId, showId, showSeatIds) => {
-  // ── 1. Validate show ──
-  const showResult = await query(
-    `SELECT sh.id, sh.show_time, sh.price_regular, sh.price_premium, sh.price_vip,
-            m.title AS movie_title, sc.name AS screen_name, v.name AS venue_name
-     FROM shows sh
-     JOIN movies m ON m.id = sh.movie_id
-     JOIN screens sc ON sc.id = sh.screen_id
-     JOIN venues v ON v.id = sc.venue_id
-     WHERE sh.id = $1 AND sh.is_active = true`,
-    [showId]
-  );
-
-  if (showResult.rows.length === 0) {
-    throw new AppError('Show not found or is no longer active.', 404);
-  }
-
-  const show = showResult.rows[0];
-
-  // Check show hasn't already started
-  // if (new Date(show.show_time) < new Date()) {
-  //   throw new AppError('Cannot book seats for a show that has already started.', 400);
-  // }
-
-  // ── 2. Validate seat IDs ──
-  if (!showSeatIds || showSeatIds.length === 0) {
-    throw new AppError('At least one seat must be selected.', 400);
-  }
-
-  if (showSeatIds.length > 10) {
-    throw new AppError('Cannot lock more than 10 seats at a time.', 400);
-  }
-
-  // Fetch the show_seats with their seat details (for price calculation)
-  const seatsResult = await query(
-    `SELECT ss.id AS show_seat_id, ss.seat_id, ss.status, ss.version,
-            s.row_label, s.seat_number, s.seat_type
-     FROM show_seats ss
-     JOIN seats s ON s.id = ss.seat_id
-     WHERE ss.id = ANY($1) AND ss.show_id = $2`,
-    [showSeatIds, showId]
-  );
-
-  if (seatsResult.rows.length !== showSeatIds.length) {
-    throw new AppError(
-      `Some seat IDs are invalid or don't belong to this show. ` +
-      `Requested: ${showSeatIds.length}, Found: ${seatsResult.rows.length}`,
-      400
-    );
-  }
-
-  // ── 3. Check availability + Redis lock ──
-  const lockedRedisKeys = []; // Track which keys we locked (for rollback)
-
+async function transaction(work) {
+  const db = await getClient();
   try {
-    for (const seat of seatsResult.rows) {
-      // Quick pre-check: is the seat already locked/booked in DB?
-      if (seat.status !== 'available') {
-        throw new AppError(
-          `Seat ${seat.row_label}${seat.seat_number} is already ${seat.status}.`,
-          409
-        );
-      }
-
-      // Redis SETNX — Set-if-Not-eXists (atomic lock acquisition)
-      // Returns 'OK' if key was set (lock acquired), null if already exists (conflict)
-      const key = seatLockKey(showId, seat.seat_id);
-      const lockResult = await redis.set(key, userId, 'EX', SEAT_LOCK_TTL, 'NX');
-
-      if (!lockResult) {
-        // Someone else locked this seat between our DB check and now
-        throw new AppError(
-          `Seat ${seat.row_label}${seat.seat_number} was just locked by another user.`,
-          409
-        );
-      }
-
-      lockedRedisKeys.push(key);
-    }
-
-    // ── 4. DB transaction: optimistic lock + create booking ──
-    const client = await getClient();
-
-    try {
-      await client.query('BEGIN');
-
-      // Optimistic lock: update each seat's status with version check
-      const lockedSeatDetails = [];
-      for (const seat of seatsResult.rows) {
-        const updateResult = await client.query(
-          `UPDATE show_seats
-           SET status = 'locked',
-               locked_at = NOW(),
-               locked_by = $1,
-               version = version + 1
-           WHERE id = $2 AND version = $3 AND status = 'available'
-           RETURNING id, seat_id, status, version`,
-          [userId, seat.show_seat_id, seat.version]
-        );
-
-        if (updateResult.rowCount === 0) {
-          // Optimistic lock failed — another transaction beat us
-          throw new AppError(
-            `Seat ${seat.row_label}${seat.seat_number} was modified by another transaction (optimistic lock conflict).`,
-            409
-          );
-        }
-
-        lockedSeatDetails.push({
-          show_seat_id: seat.show_seat_id,
-          seat_id: seat.seat_id,
-          row_label: seat.row_label,
-          seat_number: seat.seat_number,
-          seat_type: seat.seat_type,
-        });
-      }
-
-      // Calculate total amount based on seat types
-      let totalAmount = 0;
-      for (const seat of seatsResult.rows) {
-        switch (seat.seat_type) {
-          case 'vip':
-            totalAmount += parseFloat(show.price_vip);
-            break;
-          case 'premium':
-            totalAmount += parseFloat(show.price_premium);
-            break;
-          default:
-            totalAmount += parseFloat(show.price_regular);
-        }
-      }
-
-      // Create pending booking with expiry time
-      const expiresAt = new Date(Date.now() + BOOKING_EXPIRY_MINUTES * 60 * 1000);
-
-      const bookingResult = await client.query(
-        `INSERT INTO bookings (user_id, show_id, total_amount, status, expires_at)
-         VALUES ($1, $2, $3, 'pending', $4)
-         RETURNING id, user_id, show_id, total_amount, status, booked_at, expires_at`,
-        [userId, showId, totalAmount.toFixed(2), expiresAt]
-      );
-
-      const booking = bookingResult.rows[0];
-
-      // Insert booking_seats junction rows
-      for (const seat of lockedSeatDetails) {
-        const seatType = seatsResult.rows.find(s => s.seat_id === seat.seat_id).seat_type;
-        let price;
-        switch (seatType) {
-          case 'vip':
-            price = show.price_vip;
-            break;
-          case 'premium':
-            price = show.price_premium;
-            break;
-          default:
-            price = show.price_regular;
-        }
-
-        await client.query(
-          `INSERT INTO booking_seats (booking_id, show_seat_id, price)
-           VALUES ($1, $2, $3)`,
-          [booking.id, seat.show_seat_id, price]
-        );
-      }
-
-      await client.query('COMMIT');
-
-      // ─── Section 5: Invalidate seat map cache (seats just locked) ───
-      await cacheDel(CACHE_KEYS.seatMap(showId));
-      // Invalidate show list caches (available_seats count changed)
-      const movieForCache = await query('SELECT movie_id FROM shows WHERE id = $1', [showId]);
-      if (movieForCache.rows.length > 0) {
-        await invalidatePattern(`shows:${movieForCache.rows[0].movie_id}:*`);
-      }
-
-      // ─── Section 6: Emit real-time seat-update events (locked) ───
-      for (const seat of lockedSeatDetails) {
-        emitSeatUpdate(showId, seat.show_seat_id, 'locked', userId);
-      }
-
-      return {
-        booking: {
-          id: booking.id,
-          status: booking.status,
-          total_amount: booking.total_amount,
-          booked_at: booking.booked_at,
-          expires_at: booking.expires_at,
-        },
-        show: {
-          id: show.id,
-          movie_title: show.movie_title,
-          screen_name: show.screen_name,
-          venue_name: show.venue_name,
-          show_time: show.show_time,
-        },
-        locked_seats: lockedSeatDetails.map(seat => ({
-          ...seat,
-          seat_label: `${seat.row_label}${seat.seat_number}`,
-        })),
-        lock_ttl_seconds: SEAT_LOCK_TTL,
-      };
-    } catch (err) {
-      await client.query('ROLLBACK');
-      // If DB transaction failed, release Redis locks
-      for (const key of lockedRedisKeys) {
-        await redis.del(key);
-      }
-      throw err;
-    } finally {
-      client.release();
-    }
-  } catch (err) {
-    // If we failed DURING Redis locking, release any keys we already acquired
-    if (!err.statusCode || err.statusCode >= 500) {
-      for (const key of lockedRedisKeys) {
-        await redis.del(key);
-      }
-    } else if (err.statusCode === 409) {
-      // Conflict — roll back all Redis locks we successfully acquired
-      for (const key of lockedRedisKeys) {
-        await redis.del(key);
-      }
-    }
-    throw err;
-  }
-};
-
-// ─── 4.2  Confirm Booking (Payment) ───
-
-/**
- * Confirm a booking after successful payment
- *
- * Implements idempotency: if the same idempotency_key is sent twice,
- * the second call returns the existing payment instead of charging again.
- *
- * Flow:
- *   1. Validate booking exists, belongs to user, and is pending
- *   2. Check booking hasn't expired
- *   3. Check idempotency_key uniqueness (prevent double-charge)
- *   4. Simulate payment processing
- *   5. On success: mark booking confirmed, seats booked, create payment record
- *   6. On failure: mark booking failed, release seats
- *
- * @param {string} userId - UUID of the authenticated user
- * @param {string} bookingId - UUID of the booking to confirm
- * @param {string} paymentMethod - Payment method (e.g., 'credit_card', 'upi', 'debit_card')
- * @param {string} idempotencyKey - Unique key to prevent duplicate payments
- * @returns {object} { booking, payment }
- * @throws {AppError} 404 if booking not found
- * @throws {AppError} 400 if booking expired or already processed
- */
-export const confirmBooking = async (userId, bookingId, paymentMethod, idempotencyKey) => {
-  // ── 1. Fetch booking with validation ──
-  const bookingResult = await query(
-    `SELECT b.id, b.user_id, b.show_id, b.total_amount, b.status, b.expires_at,
-            sh.show_time, m.title AS movie_title
-     FROM bookings b
-     JOIN shows sh ON sh.id = b.show_id
-     JOIN movies m ON m.id = sh.movie_id
-     WHERE b.id = $1`,
-    [bookingId]
-  );
-
-  if (bookingResult.rows.length === 0) {
-    throw new AppError('Booking not found.', 404);
-  }
-
-  const booking = bookingResult.rows[0];
-
-  // Verify ownership
-  if (booking.user_id !== userId) {
-    throw new AppError('This booking does not belong to you.', 403);
-  }
-
-  // Check status
-  if (booking.status === 'confirmed') {
-    throw new AppError('This booking is already confirmed.', 400);
-  }
-
-  if (booking.status !== 'pending') {
-    throw new AppError(`Cannot confirm a booking with status '${booking.status}'.`, 400);
-  }
-
-  // Check expiry
-  if (new Date(booking.expires_at) < new Date()) {
-    // Auto-fail expired booking
-    await failBooking(bookingId, booking.show_id);
-    throw new AppError(
-      'Booking has expired. Your locked seats have been released. Please try again.',
-      400
-    );
-  }
-
-  // ── 2. Idempotency check ──
-  if (idempotencyKey) {
-    const existingPayment = await query(
-      `SELECT id, booking_id, amount, status, payment_method
-       FROM payments WHERE idempotency_key = $1`,
-      [idempotencyKey]
-    );
-
-    if (existingPayment.rows.length > 0) {
-      // Same idempotency key → return existing result (no double-charge)
-      const existing = existingPayment.rows[0];
-      const existingBookingResult = await query(
-        'SELECT id, status, total_amount, booked_at FROM bookings WHERE id = $1',
-        [existing.booking_id]
-      );
-      return {
-        booking: existingBookingResult.rows[0],
-        payment: existing,
-        idempotent: true,
-        message: 'Payment already processed (idempotent response)',
-      };
-    }
-  }
-
-  // ── 3. Simulate payment processing ──
-  // In production, this would call Razorpay/Stripe API
-  const paymentSuccess = simulatePayment(booking.total_amount, paymentMethod);
-
-  const client = await getClient();
-
-  try {
-    await client.query('BEGIN');
-
-    if (paymentSuccess) {
-      // ── Payment SUCCESS ──
-
-      // 3a. Update booking status → confirmed
-      await client.query(
-        `UPDATE bookings SET status = 'confirmed', payment_id = $1
-         WHERE id = $2`,
-        [`PAY-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`, bookingId]
-      );
-
-      // 3b. Update all locked seats → booked
-      await client.query(
-        `UPDATE show_seats SET status = 'booked'
-         WHERE id IN (
-           SELECT show_seat_id FROM booking_seats WHERE booking_id = $1
-         )`,
-        [bookingId]
-      );
-
-      // 3c. Create payment record
-      const paymentResult = await client.query(
-        `INSERT INTO payments (booking_id, amount, status, payment_method, idempotency_key)
-         VALUES ($1, $2, 'success', $3, $4)
-         RETURNING id, booking_id, amount, status, payment_method, created_at`,
-        [bookingId, booking.total_amount, paymentMethod, idempotencyKey]
-      );
-
-      // 3d. Remove Redis locks (seats are now permanently booked)
-      const lockedSeats = await query(
-        `SELECT ss.seat_id FROM show_seats ss
-         JOIN booking_seats bs ON bs.show_seat_id = ss.id
-         WHERE bs.booking_id = $1`,
-        [bookingId]
-      );
-      for (const seat of lockedSeats.rows) {
-        await redis.del(seatLockKey(booking.show_id, seat.seat_id));
-      }
-
-      await client.query('COMMIT');
-
-      // ─── Section 5: Invalidate seat map cache (seats moved to booked) ───
-      await cacheDel(CACHE_KEYS.seatMap(booking.show_id));
-      await invalidatePattern(`shows:*`);
-
-      // ─── Section 6: Emit real-time seat-update events (booked) ───
-      for (const seat of lockedSeats.rows) {
-        emitSeatUpdate(booking.show_id, seat.seat_id, 'booked');
-      }
-
-      // Fetch confirmed booking for response
-      const confirmedBooking = await query(
-        `SELECT id, user_id, show_id, total_amount, status, payment_id, booked_at
-         FROM bookings WHERE id = $1`,
-        [bookingId]
-      );
-
-      // ─── Section 6: Enqueue confirmation email job (async, non-blocking) ───
-      await addConfirmationJob({
-        bookingId,
-        userEmail: userId,         // userId placeholder — in prod, join users table
-        userName: 'Valued Customer',
-        movieTitle: booking.movie_title,
-        showTime: booking.show_time,
-        venueName: null,
-        totalAmount: booking.total_amount,
-        seats: lockedSeats.rows.map(s => `Seat-${s.seat_id}`),
-      });
-
-      return {
-        booking: confirmedBooking.rows[0],
-        payment: paymentResult.rows[0],
-        message: 'Booking confirmed successfully! 🎬',
-      };
-    } else {
-      // ── Payment FAILED ──
-
-      // Create failed payment record
-      const paymentResult = await client.query(
-        `INSERT INTO payments (booking_id, amount, status, payment_method, idempotency_key)
-         VALUES ($1, $2, 'failed', $3, $4)
-         RETURNING id, booking_id, amount, status, payment_method, created_at`,
-        [bookingId, booking.total_amount, paymentMethod, idempotencyKey]
-      );
-
-      // Update booking status → failed
-      await client.query(
-        `UPDATE bookings SET status = 'failed' WHERE id = $1`,
-        [bookingId]
-      );
-
-      // Release locked seats → available
-      await client.query(
-        `UPDATE show_seats SET status = 'available', locked_at = NULL, locked_by = NULL, version = version + 1
-         WHERE id IN (
-           SELECT show_seat_id FROM booking_seats WHERE booking_id = $1
-         )`,
-        [bookingId]
-      );
-
-      // Remove Redis locks
-      const lockedSeats = await query(
-        `SELECT ss.seat_id FROM show_seats ss
-         JOIN booking_seats bs ON bs.show_seat_id = ss.id
-         WHERE bs.booking_id = $1`,
-        [bookingId]
-      );
-      for (const seat of lockedSeats.rows) {
-        await redis.del(seatLockKey(booking.show_id, seat.seat_id));
-      }
-
-      await client.query('COMMIT');
-
-      // ─── Section 5: Invalidate seat map cache (seats released on failure) ───
-      await cacheDel(CACHE_KEYS.seatMap(booking.show_id));
-      await invalidatePattern(`shows:*`);
-
-      return {
-        booking: { id: bookingId, status: 'failed' },
-        payment: paymentResult.rows[0],
-        message: 'Payment failed. Seats have been released.',
-      };
-    }
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
+    await db.query('BEGIN');
+    const result = await work(db);
+    await db.query('COMMIT');
+    return result;
+  } catch (error) {
+    await db.query('ROLLBACK');
+    if (error.code === '23505') throw new AppError('Payment key already used.', 409);
+    throw error;
   } finally {
-    client.release();
+    db.release();
   }
-};
+}
 
-// ─── 4.3  Cancel Booking ───
-
-/**
- * Cancel a confirmed or pending booking
- *
- * For confirmed bookings:  refund payment, release seats
- * For pending bookings:    release locks, cancel booking
- *
- * @param {string} userId - UUID of the authenticated user
- * @param {string} bookingId - UUID of the booking to cancel
- * @returns {object} { booking, refund }
- * @throws {AppError} 404 if booking not found
- * @throws {AppError} 400 if already cancelled/failed
- */
-export const cancelBooking = async (userId, bookingId) => {
-  const bookingResult = await query(
-    `SELECT b.id, b.user_id, b.show_id, b.total_amount, b.status,
-            sh.show_time
-     FROM bookings b
-     JOIN shows sh ON sh.id = b.show_id
-     WHERE b.id = $1`,
-    [bookingId]
+// Only the holder of a specific reservation can remove its Redis lock.
+// A delayed retry must never delete a later customer's hold.
+async function unlock(keys, owner) {
+  await Promise.allSettled(
+    keys.map((key) =>
+      redis.eval(
+        "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end",
+        1,
+        key,
+        owner,
+      ),
+    ),
   );
+}
 
-  if (bookingResult.rows.length === 0) {
-    throw new AppError('Booking not found.', 404);
-  }
+async function publish(showId, seats, status) {
+  await Promise.allSettled([cacheDel(CACHE_KEYS.seatMap(showId)), invalidatePattern('shows:*')]);
+  for (const seat of seats) emitSeatUpdate(showId, seat.show_seat_id, status);
+}
 
-  const booking = bookingResult.rows[0];
-
-  // Verify ownership
-  if (booking.user_id !== userId) {
-    throw new AppError('This booking does not belong to you.', 403);
-  }
-
-  if (booking.status === 'cancelled') {
-    throw new AppError('This booking is already cancelled.', 400);
-  }
-
-  if (booking.status === 'failed') {
-    throw new AppError('Cannot cancel a failed booking.', 400);
-  }
-
-  const client = await getClient();
-
+export async function lockSeats(userId, showId, ids) {
+  validateSelection(ids);
+  const bookingId = randomUUID();
+  const keys = [];
+  let result;
   try {
-    await client.query('BEGIN');
-
-    // Update booking status → cancelled
-    await client.query(
-      `UPDATE bookings SET status = 'cancelled' WHERE id = $1`,
-      [bookingId]
-    );
-
-    // Release seats → available
-    await client.query(
-      `UPDATE show_seats SET status = 'available', locked_at = NULL, locked_by = NULL, version = version + 1
-       WHERE id IN (
-         SELECT show_seat_id FROM booking_seats WHERE booking_id = $1
-       )`,
-      [bookingId]
-    );
-
-    // Remove Redis locks
-    const lockedSeats = await query(
-      `SELECT ss.seat_id FROM show_seats ss
-       JOIN booking_seats bs ON bs.show_seat_id = ss.id
-       WHERE bs.booking_id = $1`,
-      [bookingId]
-    );
-    for (const seat of lockedSeats.rows) {
-      await redis.del(seatLockKey(booking.show_id, seat.seat_id));
-    }
-
-    // If booking was confirmed, create a refund payment record
-    let refund = null;
-    if (booking.status === 'confirmed') {
-      const refundResult = await client.query(
-        `INSERT INTO payments (booking_id, amount, status, payment_method)
-         VALUES ($1, $2, 'refunded', 'refund')
-         RETURNING id, booking_id, amount, status, created_at`,
-        [bookingId, booking.total_amount]
+    result = await transaction(async (db) => {
+      const {
+        rows: [show],
+      } = await db.query(
+        `SELECT sh.*, m.title movie_title, sc.name screen_name,
+        v.name venue_name FROM shows sh JOIN movies m ON m.id=sh.movie_id
+        JOIN screens sc ON sc.id=sh.screen_id JOIN venues v ON v.id=sc.venue_id
+        WHERE sh.id=$1 AND sh.is_active AND m.is_active AND sh.show_time>NOW()`,
+        [showId],
       );
-      refund = refundResult.rows[0];
+      if (!show) throw new AppError('This show is no longer available.', 404);
 
-      // Also mark the original payment as refunded
-      await client.query(
-        `UPDATE payments SET status = 'refunded', updated_at = NOW()
-         WHERE booking_id = $1 AND status = 'success'`,
-        [bookingId]
+      const { rows: seats } = await db.query(
+        `SELECT ss.id show_seat_id, ss.seat_id, ss.status, ss.version,
+        s.row_label, s.seat_number, s.seat_type FROM show_seats ss JOIN seats s ON s.id=ss.seat_id
+        WHERE ss.show_id=$1 AND ss.id=ANY($2) ORDER BY ss.id`,
+        [showId, ids],
       );
-    }
-
-    await client.query('COMMIT');
-
-    // ─── Section 5: Invalidate seat map cache (seats released on cancel) ───
-    await cacheDel(CACHE_KEYS.seatMap(booking.show_id));
-    await invalidatePattern(`shows:*`);
-
-    // ─── Section 6: Emit real-time seat-update events (available) ───
-    for (const seat of lockedSeats.rows) {
-      emitSeatUpdate(booking.show_id, seat.seat_id, 'available');
-    }
-
-    // ─── Section 6: Enqueue cancellation email job (async, non-blocking) ───
-    await addCancellationJob({
-      bookingId,
-      userEmail: userId,          // userId placeholder — in prod, join users table
-      userName: 'Valued Customer',
-      movieTitle: '(Movie)',       // In prod, JOIN movies table here
-      refundAmount: refund ? parseFloat(booking.total_amount) : 0,
+      if (seats.length !== ids.length) throw new AppError('Invalid seats for this show.', 400);
+      let total = 0;
+      for (const seat of seats) {
+        const key = seatLockKey(showId, seat.seat_id);
+        if (
+          seat.status !== 'available' ||
+          !(await redis.set(key, bookingId, 'EX', SEAT_LOCK_TTL, 'NX'))
+        ) {
+          throw new AppError('A selected seat is no longer available.', 409);
+        }
+        keys.push(key);
+        const change = await db.query(
+          `UPDATE show_seats SET status='locked',locked_at=NOW(),
+          locked_by=$1,version=version+1 WHERE id=$2 AND version=$3 AND status='available'`,
+          [userId, seat.show_seat_id, seat.version],
+        );
+        if (!change.rowCount) throw new AppError('A seat just changed. Select again.', 409);
+        seat.price = Number(show['price_' + seat.seat_type]);
+        total += seat.price;
+      }
+      const expires = new Date(Math.min(Date.now() + BOOKING_EXPIRY_MINUTES * 60000, +show.show_time));
+      const {
+        rows: [booking],
+      } = await db.query(
+        `INSERT INTO bookings(id,user_id,show_id,total_amount,expires_at)
+        VALUES ($1,$2,$3,$4,$5) RETURNING id,status,total_amount,booked_at,expires_at`,
+        [bookingId, userId, showId, total, expires],
+      );
+      for (const seat of seats) {
+        await db.query('INSERT INTO booking_seats (booking_id,show_seat_id,price) VALUES ($1,$2,$3)', [
+          bookingId,
+          seat.show_seat_id,
+          seat.price,
+        ]);
+      }
+      return { booking, show, locked_seats: seats, expires_at: expires };
     });
-
-    return {
-      booking: {
-        id: bookingId,
-        previous_status: booking.status,
-        new_status: 'cancelled',
-        total_amount: booking.total_amount,
-      },
-      refund,
-      message: booking.status === 'confirmed'
-        ? 'Booking cancelled. Refund initiated.'
-        : 'Booking cancelled. Locked seats have been released.',
-    };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
+  } catch (error) {
+    await unlock(keys, bookingId);
+    throw error;
   }
-};
+  await publish(showId, result.locked_seats, 'locked');
+  return result;
+}
 
-// ─── 4.4  Get User Bookings ───
+// Serialize payment, cancellation and cleanup against the same booking row.
+// Do network side effects only after committing the booking and its seats.
+async function transition(userId, id, action, method, key) {
+  const result = await transaction(async (db) => {
+    const {
+      rows: [b],
+    } = await db.query(
+      `SELECT b.*, sh.show_time, m.title movie_title, v.name venue_name,
+      u.email, u.name FROM bookings b JOIN users u ON b.user_id=u.id JOIN shows sh ON b.show_id=sh.id
+      JOIN movies m ON sh.movie_id=m.id JOIN screens sc ON sh.screen_id=sc.id JOIN venues v ON v.id=sc.venue_id
+      WHERE b.id=$1 FOR UPDATE OF b`,
+      [id],
+    );
+    if (!b || (action !== 'expire' && b.user_id !== userId))
+      throw new AppError('Booking not found.', 404);
+    if (action === 'confirm' && b.status === 'confirmed') {
+      const {
+        rows: [payment],
+      } = await db.query('SELECT * FROM payments WHERE booking_id=$1 AND idempotency_key=$2', [id, key]);
+      if (payment)
+        return {
+          booking: { id, status: b.status, total_amount: b.total_amount },
+          payment,
+          message: 'Booking already confirmed.',
+          idempotent: true,
+        };
+    }
+    const status = nextStatus(b, action);
+    if (status === b.status) return null;
+    const confirm = status === 'confirmed';
+    const refund = status === 'cancelled' && b.status === 'confirmed';
+    let payment;
+    if (confirm || refund) {
+      // Demo payments are deterministic. No card numbers or transfers.
+      const charges = await db.query(
+        `INSERT INTO payments(booking_id,amount,status,payment_method,idempotency_key)
+        VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [
+          id,
+          b.total_amount,
+          confirm ? 'success' : 'refunded',
+          confirm ? method : 'demo',
+          confirm ? key : null,
+        ],
+      );
+      payment = charges.rows[0];
+    }
+    const {
+      rows: [booking],
+    } = await db.query(
+      `UPDATE bookings SET status=$1,payment_id=COALESCE($2,payment_id)
+      WHERE id=$3 RETURNING id,status,show_id,total_amount,payment_id,booked_at`,
+      [status, confirm ? payment.id : null, id],
+    );
+    const { rows: seats } = await db.query(
+      `UPDATE show_seats ss SET status=$1, locked_by=NULL,
+      locked_at=NULL, version=version+1 FROM booking_seats bs, seats s
+      WHERE bs.booking_id=$2 AND bs.show_seat_id=ss.id AND ss.seat_id=s.id
+      AND (ss.status='locked' AND ss.locked_by=$3 OR ss.status='booked' AND $4)
+      RETURNING ss.id show_seat_id, ss.seat_id, s.row_label, s.seat_number`,
+      [confirm ? 'booked' : 'available', id, b.user_id, refund],
+    );
+    const count = await db.query('SELECT count(*) FROM booking_seats WHERE booking_id=$1', [id]);
+    if (seats.length !== Number(count.rows[0].count)) throw new AppError('Seat hold has changed.', 409);
+    return {
+      booking: { ...booking, previous_status: b.status, new_status: status },
+      payment: confirm ? payment : undefined,
+      refund: refund ? payment : null,
+      seats,
+      b,
+      message: confirm
+        ? 'Booking confirmed.'
+        : refund
+          ? 'Booking cancelled and demo payment refunded.'
+          : 'Hold released.',
+    };
+  });
+  if (!result || result.idempotent) return result;
+  const { seats, b, ...response } = result;
+  await unlock(
+    seats.map((s) => seatLockKey(b.show_id, s.seat_id)),
+    id,
+  );
+  await publish(b.show_id, seats, response.booking.status === 'confirmed' ? 'booked' : 'available');
+  if (response.booking.status === 'failed') {
+    if (action !== 'expire') throw new AppError('Your hold expired. Choose seats again.', 409);
+    return response;
+  }
+  const enqueue = action === 'confirm' ? addConfirmationJob : addCancellationJob;
+  enqueue({
+    bookingId: id,
+    userEmail: b.email,
+    userName: b.name,
+    movieTitle: b.movie_title,
+    showTime: b.show_time,
+    venueName: b.venue_name,
+    totalAmount: b.total_amount,
+    refundAmount: Number(response.refund?.amount || 0),
+    seats: seats.map((s) => s.row_label + s.seat_number),
+  }).catch((err) => console.error('Notification failed', err.message));
+  return response;
+}
 
-/**
- * Get booking history for the authenticated user
- *
- * Returns all bookings with show and movie details, ordered by most recent.
- * Includes seat details for each booking.
- *
- * @param {string} userId - UUID of the authenticated user
- * @param {object} options - Pagination options
- * @param {number} options.page - Page number (default: 1)
- * @param {number} options.limit - Results per page (default: 10)
- * @returns {object} { bookings, pagination }
- */
+export const confirmBooking = (user, id, method, key) => transition(user, id, 'confirm', method, key);
+export const cancelBooking = (user, id) => transition(user, id, 'cancel');
+export async function expirePendingBookings() {
+  const { rows } = await query(
+    "SELECT id FROM bookings WHERE status='pending' AND expires_at<=NOW() LIMIT 200",
+  );
+  let expired = 0;
+  for (const { id } of rows) if (await transition(null, id, 'expire')) expired++;
+  return { expired };
+}
+export const expireStaleLocks = expirePendingBookings;
+
 export const getUserBookings = async (userId, { page = 1, limit = 10 } = {}) => {
   const offset = (page - 1) * limit;
 
   // Count total bookings for pagination
-  const countResult = await query(
-    'SELECT COUNT(*) FROM bookings WHERE user_id = $1',
-    [userId]
-  );
+  const countResult = await query('SELECT COUNT(*) FROM bookings WHERE user_id = $1', [userId]);
   const totalCount = parseInt(countResult.rows[0].count);
 
   // Fetch bookings with show + movie details
   const bookingsResult = await query(
-    `SELECT b.id, b.total_amount, b.status, b.payment_id, b.booked_at, b.expires_at,
+    `SELECT b.id, b.show_id, b.total_amount, b.status, b.payment_id, b.booked_at, b.expires_at,
             sh.show_time,
             m.title AS movie_title, m.poster_url, m.duration_minutes,
             sc.name AS screen_name,
@@ -704,7 +267,7 @@ export const getUserBookings = async (userId, { page = 1, limit = 10 } = {}) => 
      WHERE b.user_id = $1
      ORDER BY b.booked_at DESC
      LIMIT $2 OFFSET $3`,
-    [userId, limit, offset]
+    [userId, limit, offset],
   );
 
   // For each booking, fetch its seats
@@ -718,12 +281,12 @@ export const getUserBookings = async (userId, { page = 1, limit = 10 } = {}) => 
        JOIN seats s ON s.id = ss.seat_id
        WHERE bs.booking_id = $1
        ORDER BY s.row_label, s.seat_number`,
-      [booking.id]
+      [booking.id],
     );
 
     bookings.push({
       ...booking,
-      seats: seatsResult.rows.map(seat => ({
+      seats: seatsResult.rows.map((seat) => ({
         label: `${seat.row_label}${seat.seat_number}`,
         type: seat.seat_type,
         price: seat.price,
@@ -771,7 +334,7 @@ export const getBookingDetails = async (userId, bookingId) => {
      JOIN venues v ON v.id = sc.venue_id
      JOIN cities c ON c.id = v.city_id
      WHERE b.id = $1`,
-    [bookingId]
+    [bookingId],
   );
 
   if (bookingResult.rows.length === 0) {
@@ -793,7 +356,7 @@ export const getBookingDetails = async (userId, bookingId) => {
      JOIN seats s ON s.id = ss.seat_id
      WHERE bs.booking_id = $1
      ORDER BY s.row_label, s.seat_number`,
-    [bookingId]
+    [bookingId],
   );
 
   // Fetch payment history
@@ -802,7 +365,7 @@ export const getBookingDetails = async (userId, bookingId) => {
      FROM payments
      WHERE booking_id = $1
      ORDER BY created_at ASC`,
-    [bookingId]
+    [bookingId],
   );
 
   return {
@@ -830,7 +393,7 @@ export const getBookingDetails = async (userId, bookingId) => {
       language: booking.language,
       rating: booking.rating,
     },
-    seats: seatsResult.rows.map(seat => ({
+    seats: seatsResult.rows.map((seat) => ({
       label: `${seat.row_label}${seat.seat_number}`,
       type: seat.seat_type,
       price: seat.price,
@@ -838,136 +401,4 @@ export const getBookingDetails = async (userId, bookingId) => {
     seat_count: seatsResult.rows.length,
     payments: paymentsResult.rows,
   };
-};
-
-// ─── 4.6  Auto-Expiry (Internal Helpers) ───
-
-/**
- * Fail a booking and release its seats (used by expiry and payment failure)
- *
- * @param {string} bookingId - UUID of the booking to fail
- * @param {number} showId - Show ID (for Redis key construction)
- */
-const failBooking = async (bookingId, showId) => {
-  const client = await getClient();
-
-  try {
-    await client.query('BEGIN');
-
-    // Update booking → failed
-    await client.query(
-      `UPDATE bookings SET status = 'failed' WHERE id = $1 AND status = 'pending'`,
-      [bookingId]
-    );
-
-    // Release seats
-    const seatsResult = await client.query(
-      `UPDATE show_seats SET status = 'available', locked_at = NULL, locked_by = NULL, version = version + 1
-       WHERE id IN (
-         SELECT show_seat_id FROM booking_seats WHERE booking_id = $1
-       ) AND status = 'locked'
-       RETURNING seat_id`,
-      [bookingId]
-    );
-
-    // Remove Redis locks
-    for (const seat of seatsResult.rows) {
-      await redis.del(seatLockKey(showId, seat.seat_id));
-    }
-
-    await client.query('COMMIT');
-
-    // ─── Section 5: Invalidate seat map cache (stale locks released) ───
-    await cacheDel(CACHE_KEYS.seatMap(showId));
-    await invalidatePattern(`shows:*`);
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error(`❌ Failed to expire booking ${bookingId}:`, err.message);
-  } finally {
-    client.release();
-  }
-};
-
-/**
- * Expire all stale locked seats (locks older than TTL)
- *
- * This is called by the cleanup cron job (Section 6).
- * Finds show_seats that have been 'locked' for longer than the TTL
- * and releases them back to 'available'.
- *
- * @returns {number} Number of seats released
- */
-export const expireStaleLocks = async () => {
-  const lockTtlInterval = `${SEAT_LOCK_TTL} seconds`;
-
-  const result = await query(
-    `UPDATE show_seats
-     SET status = 'available', locked_at = NULL, locked_by = NULL, version = version + 1
-     WHERE status = 'locked'
-       AND locked_at < NOW() - INTERVAL '${lockTtlInterval}'
-     RETURNING show_id, seat_id`,
-  );
-
-  // Clean up Redis keys for expired seats
-  for (const seat of result.rows) {
-    await redis.del(seatLockKey(seat.show_id, seat.seat_id));
-  }
-
-  if (result.rowCount > 0) {
-    console.log(`🔓 Released ${result.rowCount} stale seat locks`);
-  }
-
-  return result.rowCount;
-};
-
-/**
- * Expire all pending bookings past their expires_at timestamp
- *
- * This is called by the cleanup cron job (Section 6).
- * Finds bookings in 'pending' status that have passed their expiry time,
- * fails them, and releases their locked seats.
- *
- * @returns {number} Number of bookings expired
- */
-export const expirePendingBookings = async () => {
-  // Find expired pending bookings
-  const expiredResult = await query(
-    `SELECT id, show_id FROM bookings
-     WHERE status = 'pending' AND expires_at < NOW()`
-  );
-
-  let count = 0;
-  for (const booking of expiredResult.rows) {
-    await failBooking(booking.id, booking.show_id);
-    count++;
-  }
-
-  if (count > 0) {
-    console.log(`⏰ Expired ${count} pending bookings`);
-  }
-
-  return count;
-};
-
-// ─── 4.7  Payment Simulation ───
-
-/**
- * Simulate a payment gateway call
- *
- * In production this would call Razorpay, Stripe, or PayTM.
- * For this project, we simulate with a 90% success rate.
- *
- * @param {number} amount - Payment amount
- * @param {string} method - Payment method
- * @returns {boolean} true if payment succeeded
- */
-const simulatePayment = (amount, method) => {
-  // Simulate network delay (in production, this is where you'd await the gateway)
-  console.log(`💳 Processing payment: ₹${amount} via ${method}`);
-
-  // 90% success rate for simulation
-  const success = Math.random() < 0.9;
-
-  console.log(`💳 Payment result: ${success ? '✅ SUCCESS' : '❌ FAILED'}`);
-  return success;
 };

@@ -6,13 +6,13 @@
  *  Layer 1 — Nginx (nginx.conf)
  *    • limit_req_zone  zone=general  rate=30r/s   (all routes)
  *    • limit_req_zone  zone=auth     rate=5r/m    (/api/auth/*)
- *    • limit_req_zone  zone=booking  rate=10r/m   (/api/bookings/*)
+ *    • limit_req_zone  zone=booking  rate=30r/m   (/api/bookings/*)
  *    → Blocked at the gateway before the request even hits Node.js
  *
  *  Layer 2 — Express (this file)
- *    • globalLimiter   100 req / 15 min  (all routes)
+ *    • globalLimiter   300 req / 15 min  (all routes)
  *    • authLimiter     10  req / 15 min  (/api/auth/*)
- *    • bookingLimiter  5   req / 1 min   (/api/bookings/* — seat-lock heavy)
+ *    • bookingLimiter  15  req / 1 min   (/api/bookings/* — seat-lock heavy)
  *    → Catches direct requests to Express (bypassing Nginx in dev), and
  *      provides app-level counters that work even behind a CDN.
  *
@@ -35,10 +35,11 @@ const tooManyRequestsResponse = (message) => ({
 
 // ── 1. Global Limiter ─────────────────────────────────────────────────────────
 // Applies to ALL routes mounted after app.use(globalLimiter).
-// 100 requests per 15-minute window is generous for normal browsing.
+// Include a margin for seat updates.
 export const globalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,          // 15 minutes
-  max: 100,                           // 100 requests per window per IP
+  max: 300,
+  skip: req => req.path.startsWith('/health'),
   standardHeaders: true,              // Set RateLimit-* response headers (RFC 6585)
   legacyHeaders: false,               // Disable deprecated X-RateLimit-* headers
   message: tooManyRequestsResponse(
@@ -66,10 +67,11 @@ export const authLimiter = rateLimit({
 // ── 3. Booking Limiter ────────────────────────────────────────────────────────
 // Applied to /api/bookings routes.
 // Lock-seats is a heavy operation: Redis SETNX + DB write + Socket emit.
-// 5 bookings per minute is very generous for real users; scripts will be blocked.
+// Count writes only.
 export const bookingLimiter = rateLimit({
   windowMs: 1 * 60 * 1000,           // 1 minute
-  max: 5,                             // 5 booking operations per minute per IP
+  max: 15,
+  skip: req => req.method === 'GET',
   standardHeaders: true,
   legacyHeaders: false,
   message: tooManyRequestsResponse(

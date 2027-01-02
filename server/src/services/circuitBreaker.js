@@ -52,7 +52,7 @@ import CircuitBreaker from 'opossum';
 
 // ── Simulated payment gateway function ───────────────────────────────────────
 // In production, replace with: axios.post('https://payment-gateway.com/charge', data)
-// This simulation randomly fails 20% of the time to let you see the breaker trip.
+// Use PAYMENT_FAILURE_RATE to opt into failure simulation.
 
 /**
  * @param {{ bookingId: string, amount: number, method: string }} paymentData
@@ -63,8 +63,8 @@ async function callPaymentGateway(paymentData) {
   const latency = 200 + Math.random() * 600;
   await new Promise((resolve) => setTimeout(resolve, latency));
 
-  // Simulate 20% failure rate (set to 1.0 to test tripping the breaker quickly)
-  const FAILURE_RATE = parseFloat(process.env.PAYMENT_FAILURE_RATE || '0.2');
+  // Default to success (set to 1.0 to test tripping the breaker quickly)
+  const FAILURE_RATE = parseFloat(process.env.PAYMENT_FAILURE_RATE || '0');
   if (Math.random() < FAILURE_RATE) {
     throw new Error('Payment gateway timeout — upstream unavailable');
   }

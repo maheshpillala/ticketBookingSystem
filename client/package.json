@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "@fontsource-variable/manrope": "^6.0.1",
+    "@fontsource-variable/space-grotesk": "^6.0.2",
+    "@vitejs/plugin-react": "^6.4.0",
+    "lucide-react": "^1.98.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "socket.io-client": "^4.8.4",
+    "vite": "^8.4.6"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite"
+  }
+}

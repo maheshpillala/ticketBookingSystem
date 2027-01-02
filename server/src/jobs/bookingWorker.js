@@ -55,7 +55,6 @@ const sendConfirmationEmail = async (data) => {
   await new Promise((resolve) => setTimeout(resolve, 100 + Math.random() * 200));
 
   console.log('\n📧 ─── CONFIRMATION EMAIL ──────────────────────────────');
-  console.log(`   To:       ${userEmail} (${userName || 'Valued Customer'})`);
   console.log(`   Subject:  ✅ Booking Confirmed — ${movieTitle}`);
   console.log(`   Body:`);
   console.log(`     Booking ID:  ${bookingId}`);
@@ -78,7 +77,6 @@ const sendCancellationEmail = async (data) => {
   await new Promise((resolve) => setTimeout(resolve, 100 + Math.random() * 200));
 
   console.log('\n❌ ─── CANCELLATION EMAIL ──────────────────────────────');
-  console.log(`   To:       ${userEmail} (${userName || 'Valued Customer'})`);
   console.log(`   Subject:  ❌ Booking Cancelled — ${movieTitle}`);
   console.log(`   Body:`);
   console.log(`     Booking ID:  ${bookingId}`);
